@@ -284,11 +284,12 @@ pub fn credential_mode_from_oauth(o: &JsValue) -> &'static str {
     if js_trim(&key).to_lowercase().starts_with("sk-ant-api03-") {
         return "apikey";
     }
-    if is_official_setup_token_grant(o) {
-        return "official-setup-token";
-    }
+    // An explicit non-official setup mode must survive the inference-only scope heuristic.
     if labeled == Some("setup-token") {
         return "setup-token";
+    }
+    if is_official_setup_token_grant(o) {
+        return "official-setup-token";
     }
     let scope = scope_text(o);
     let flavor = str_or_empty(o.get("flavor"));

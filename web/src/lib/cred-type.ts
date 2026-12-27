@@ -105,6 +105,22 @@ export function canRefreshCredential(vm: Vm | undefined): boolean {
   return true
 }
 
+export function isAuthorizationPaste(value: string): boolean {
+  const text = value.trim()
+  const params = text.split(/[?&#]/)
+  return (
+    /^https?:\/\//i.test(text) ||
+    /^(?:(?:authorization\s+code|code|授权码)\s*[:：]\s*)?[^\s#]+\s*#\s*[^\s#]+$/i.test(
+      text
+    ) ||
+    /^(?:[a-z0-9.-]+(?::[0-9]+)?)?\/(?:oauth2?\/authorize|(?:oauth2?\/)?callback)(?:[/?#]|$)/i.test(
+      text
+    ) ||
+    (params.some((p) => /^code=.+/i.test(p)) &&
+      params.some((p) => /^state=.+/i.test(p)))
+  )
+}
+
 /** 导入面板里用户选择的凭证类型。与 `CredType` 不同，它没有 `none`。 */
 export type ImportKind = 'oauth' | 'setup-token' | 'apikey'
 

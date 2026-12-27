@@ -43,10 +43,10 @@ pub fn looks_like_official_setup_token(value: &str) -> bool {
 pub fn official_setup_token_to_oauth(
     token: &str,
     extra: Option<&Value>,
-    now_ms: i64,
+    _now_ms: i64,
 ) -> Result<Value, CodedError> {
     let access = compact(token);
-    if !looks_like_official_setup_token(&access) {
+    if crate::import::is_authorization_paste(token) || !looks_like_official_setup_token(&access) {
         return Err(CodedError::new(
             "setup_token_invalid",
             "需要官方 claude setup-token 打印的一年期 sk-ant-oat01-…",
@@ -57,7 +57,7 @@ pub fn official_setup_token_to_oauth(
         "mode": "official-setup-token",
         "access_token": access,
         "refresh_token": "",
-        "expires_at": now_ms + 365 * 24 * 60 * 60 * 1000,
+        "expires_at": null,
         "scope": "user:inference",
         "scopes": ["user:inference"],
         "source": SETUP_TOKEN_SOURCE,
@@ -70,4 +70,19 @@ pub fn official_setup_token_to_oauth(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_official_token_does_not_restart_its_lifetime() {
+        let token = format!("sk-ant-oat01-{}", "x".repeat(110));
+        let pasted = official_setup_token_to_oauth(&token, None, 1234).unwrap();
+        assert!(pasted["expires_at"].is_null());
+        let known = official_setup_token_to_oauth(&token, Some(&json!({"expires_at":55555})), 1234)
+            .unwrap();
+        assert_eq!(known["expires_at"], 55555);
+    }
 }

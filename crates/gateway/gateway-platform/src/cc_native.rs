@@ -466,6 +466,68 @@ impl CcZeroBillingConfig {
     }
 }
 
+/// Outbound `thinking.display` policy matching `routing.compatibility.thinking_display`.
+///
+/// `Passthrough` (the default for standalone `CcNativeBuilder` wire-parity tests) leaves
+/// caller / builder defaults intact. `Summarized` matches Node `applyThinkingDisplay()`:
+/// active `adaptive` / `enabled` thinking with hidden (`omitted`, `updates`) or unset
+/// `display` is rewritten to `"summarized"` before beta header selection so
+/// `thinking-display-updates-2026-08-18` is not emitted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CcThinkingDisplayMode {
+    #[default]
+    Passthrough,
+    Summarized,
+}
+
+impl CcThinkingDisplayMode {
+    /// Parses `routing.compatibility.thinking_display` with Node `thinkingDisplayMode()`
+    /// semantics: defaults to `Summarized`; only explicit `"passthrough"` opts out.
+    pub fn from_routing_compat(routing: &Value) -> Self {
+        let raw = routing
+            .get("compatibility")
+            .and_then(|c| c.get("thinking_display"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if raw.as_deref() == Some("passthrough") {
+            Self::Passthrough
+        } else {
+            Self::Summarized
+        }
+    }
+}
+
+fn apply_cc_thinking_display(
+    thinking_val: &mut Option<Value>,
+    mode: CcThinkingDisplayMode,
+    is_legacy_haiku: bool,
+) {
+    if mode != CcThinkingDisplayMode::Summarized || is_legacy_haiku {
+        return;
+    }
+    let Some(Value::Object(obj)) = thinking_val.as_mut() else {
+        return;
+    };
+    let ty = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if !matches!(ty.as_deref(), Some("adaptive" | "enabled")) {
+        return;
+    }
+    let display = obj
+        .get("display")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if display == "summarized" {
+        return;
+    }
+    if display.is_empty() || matches!(display.as_str(), "omitted" | "updates") {
+        obj.insert("display".to_owned(), Value::String("summarized".to_owned()));
+    }
+}
+
 /// Fine-grained build options for [`CcNativeBuilder`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CcNativeBuildOptions {
@@ -508,6 +570,10 @@ pub struct CcNativeBuildOptions {
     /// Resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body -> `routing.compatibility.cache_ttl` -> `1h`),
     /// capped to `5m` whenever `extended-cache-ttl-2025-04-11` is inactive or sticky-rejected.
     pub cache_ttl: Option<CacheTtl>,
+    /// Outbound `thinking.display` policy from `routing.compatibility.thinking_display`.
+    /// Defaults to `Passthrough` when unspecified in direct builder calls; `unified/dispatch.rs`
+    /// populates it via [`CcThinkingDisplayMode::from_routing_compat`].
+    pub thinking_display: CcThinkingDisplayMode,
     /// dofastted/vm2api#4129: third-party request with zero cache signals routed to a CRAG slot
     /// advertising `request_cache_ttl_none`. The gateway then adds no breakpoints of its own
     /// (no rolling message breakpoint, no fixed `system` breakpoints) and the transport
@@ -639,8 +705,23 @@ impl CcNativeBuilder {
             draft.params().max_tokens,
             &draft.params().thinking,
         );
-        let has_unsigned_open_loop_assistant =
-            has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let is_explicit_adaptive_open_loop_safe = (!ctx.needs_signature_strip
+            || draft.preserve_thinking_signatures)
+            && protocol::supports_adaptive_thinking(&model_lower)
+            && matches!(
+                &draft.params().thinking,
+                gateway_ir::ThinkingMode::Adaptive { .. }
+                    | gateway_ir::ThinkingMode::Level { .. }
+                    | gateway_ir::ThinkingMode::Enabled {
+                        budget_tokens: None,
+                        ..
+                    }
+            );
+        let has_unsigned_open_loop_assistant = if is_explicit_adaptive_open_loop_safe {
+            protocol::has_unsigned_thinking_block_in_open_loop(draft, ctx)
+        } else {
+            has_assistant_without_signed_thinking_in_open_loop(draft, ctx)
+        };
         let forced_tool_choice =
             !draft.tools().is_empty() && crate::is_forced_tool_choice(draft.tool_choice());
         let mut thinking_val = if is_non_main_class || forced_tool_choice {
@@ -656,6 +737,9 @@ impl CcNativeBuilder {
                 is_count_tokens,
             )
         };
+        if !opts.strict_passthrough {
+            apply_cc_thinking_display(&mut thinking_val, opts.thinking_display, is_legacy_haiku);
+        }
         let thinking_display_updates = thinking_val
             .as_ref()
             .and_then(|t| t.get("display"))

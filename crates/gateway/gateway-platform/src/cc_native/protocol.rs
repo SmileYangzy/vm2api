@@ -441,8 +441,125 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
     ctx: &SlotContext,
 ) -> bool {
     let items = draft.items();
-    if items.is_empty() {
+    let Some(open_start) = open_tool_loop_start(items) else {
         return false;
+    };
+
+    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking
+    // (or a native Anthropic opaque server block such as `compaction`, `server_tool_use`, `mcp_tool_use`).
+    let mut pos = open_start;
+    while pos < items.len() {
+        let role = items[pos].role;
+        let start = pos;
+        while pos < items.len() && items[pos].role == role {
+            pos += 1;
+        }
+        if role == FlatRole::Assistant
+            && !is_valid_open_loop_thinking_block(&items[start].block, draft, ctx)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether any Assistant turn in the active open tool loop carries an invalid/unsigned
+/// `FlatBlock::Thinking` (e.g. missing Anthropic signature, foreign signature/sealed blob, or
+/// sticky-rejected compaction/advisor history). Unlike
+/// [`has_assistant_without_signed_thinking_in_open_loop`], an Assistant turn inside a real open
+/// tool loop (containing at least one `ToolResult`) that legitimately omitted thinking under
+/// `adaptive` mode (e.g. a quick `[tool_use: Read]` turn) is allowed, and valid Anthropic
+/// hosted/provider opaque blocks (such as `web_search_tool_result`, `advisor_tool_result`,
+/// `server_tool_use`, `mcp_tool_use`) are NOT misclassified as unsigned thinking.
+pub(super) fn has_unsigned_thinking_block_in_open_loop(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+) -> bool {
+    let items = draft.items();
+    let Some(open_start) = open_tool_loop_start(items) else {
+        return false;
+    };
+    let is_active_tool_result_tail = items.last().is_some_and(|it| it.role == FlatRole::User)
+        && items[open_start..].iter().any(|it| {
+            it.role == FlatRole::User && matches!(it.block, FlatBlock::ToolResult { .. })
+        });
+    if !is_active_tool_result_tail {
+        // Not a User(tool_result)-terminated open tool loop (e.g. standalone trailing Assistant
+        // prefill or prefill after a tool_result): preserve strict legacy guard so adaptive
+        // thinking does not trigger unexpected `Continue.` insertion.
+        return has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+    }
+    for item in &items[open_start..] {
+        if item.role == FlatRole::Assistant
+            && is_invalid_open_loop_thinking_block(&item.block, draft, ctx)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_compaction_opaque_allowed(draft: &AttemptDraft, ctx: &SlotContext) -> bool {
+    ctx.sticky_rejected_betas.is_empty()
+        || detect_required_compact_beta(
+            draft,
+            !matches!(
+                ctx.channel,
+                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+            ),
+        )
+        .is_some_and(|beta| {
+            !ctx.sticky_rejected_betas
+                .iter()
+                .any(|rejected| rejected.trim().eq_ignore_ascii_case(beta))
+        })
+}
+
+fn is_invalid_open_loop_thinking_block(
+    block: &FlatBlock,
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+) -> bool {
+    match block {
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+            ..
+        } => false,
+        FlatBlock::Thinking {
+            sealed:
+                Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+            ..
+        } => match payload.get("type").and_then(Value::as_str) {
+            Some("compaction") => !is_compaction_opaque_allowed(draft, ctx),
+            _ if is_advisor_history_payload(payload) => ctx
+                .sticky_rejected_betas
+                .iter()
+                .any(|rejected| rejected.trim().eq_ignore_ascii_case(BETA_ADVISOR_TOOL)),
+            _ => false,
+        },
+        FlatBlock::Thinking {
+            sealed: Some(_), ..
+        } => true,
+        FlatBlock::Thinking {
+            signature: Some(sig),
+            sealed: None,
+            ..
+        } => sig.proto != VendorProto::Anthropic,
+        FlatBlock::Thinking {
+            signature: None,
+            sealed: None,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+fn open_tool_loop_start(items: &[gateway_ir::FlatItem]) -> Option<usize> {
+    if items.is_empty() {
+        return None;
     }
     // Find the start of the active open tool loop (after the last User segment without ToolResult).
     let mut cursor = items.len();
@@ -472,70 +589,46 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
             .position(|it| it.role == FlatRole::Assistant)
             .unwrap_or(items.len());
     }
-    if open_start >= items.len() {
-        return false;
-    }
+    (open_start < items.len()).then_some(open_start)
+}
 
-    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking
-    // (or a native Anthropic opaque server block such as `compaction`, `server_tool_use`, `mcp_tool_use`).
-    let mut pos = open_start;
-    while pos < items.len() {
-        let role = items[pos].role;
-        let start = pos;
-        while pos < items.len() && items[pos].role == role {
-            pos += 1;
+fn is_valid_open_loop_thinking_block(
+    block: &FlatBlock,
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+) -> bool {
+    matches!(
+        block,
+        FlatBlock::Thinking {
+            signature: Some(sig),
+            ..
+        } if sig.proto == VendorProto::Anthropic
+    ) || matches!(
+        block,
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
+            ..
         }
-        if role == FlatRole::Assistant {
-            let first_ok = matches!(
-                &items[start].block,
-                FlatBlock::Thinking {
-                    signature: Some(sig),
-                    ..
-                } if sig.proto == VendorProto::Anthropic
-            ) || matches!(
-                &items[start].block,
-                FlatBlock::Thinking {
-                    sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
-                    ..
-                }
-            ) || matches!(
-                &items[start].block,
-                FlatBlock::Thinking {
-                    sealed: Some(SealedBlob::Opaque {
-                        proto: VendorProto::Anthropic,
-                        payload,
-                    }),
-                    ..
-                } if match payload.get("type").and_then(Value::as_str) {
-                    Some("compaction") => ctx.sticky_rejected_betas.is_empty()
-                        || detect_required_compact_beta(
-                            draft,
-                            !matches!(
-                                ctx.channel,
-                                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                            ),
-                        )
-                        .is_some_and(|beta| {
-                            !ctx.sticky_rejected_betas.iter().any(|rejected| {
-                                rejected.trim().eq_ignore_ascii_case(beta)
-                            })
-                        }),
-                    Some("server_tool_use") if is_advisor_history_payload(payload) => {
-                        // Dropped from the wire when the advisor beta is sticky-rejected.
-                        !ctx.sticky_rejected_betas.iter().any(|rejected| {
-                            rejected.trim().eq_ignore_ascii_case(BETA_ADVISOR_TOOL)
-                        })
-                    }
-                    Some("server_tool_use" | "mcp_tool_use") => true,
-                    _ => false,
-                }
-            );
-            if !first_ok {
-                return true;
+    ) || matches!(
+        block,
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload,
+            }),
+            ..
+        } if match payload.get("type").and_then(Value::as_str) {
+            Some("compaction") => is_compaction_opaque_allowed(draft, ctx),
+            Some("server_tool_use") if is_advisor_history_payload(payload) => {
+                // Dropped from the wire when the advisor beta is sticky-rejected.
+                !ctx.sticky_rejected_betas.iter().any(|rejected| {
+                    rejected.trim().eq_ignore_ascii_case(BETA_ADVISOR_TOOL)
+                })
             }
+            Some("server_tool_use" | "mcp_tool_use") => true,
+            _ => false,
         }
-    }
-    false
+    )
 }
 
 pub(super) fn supports_adaptive_thinking(model_lower: &str) -> bool {

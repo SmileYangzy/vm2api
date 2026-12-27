@@ -330,6 +330,16 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
     }
 
     fn cli_bin(&self, vm: &Value) -> String {
+        match vm2_hostports::materialize::native_wrap_terminal_bin(
+            &self.host.wrap,
+            self.host.package.env(),
+            &self.host.env,
+            vm,
+        ) {
+            Ok(Some(bin)) => return bin,
+            Err(_) => return String::new(), // Keep the maintenance shell available without a CLI; login reports the staging error.
+            Ok(None) => {}
+        }
         let arch = if cfg!(target_arch = "aarch64") {
             "arm64"
         } else {
@@ -483,6 +493,19 @@ pub(crate) fn stage_auth_claude_with(
         return Ok(());
     }
     let env = ctx.package.env();
+    match vm2_hostports::materialize::native_wrap_terminal_bin(ctx.wrap, env, slot_env, vm) {
+        Ok(Some(_)) => return Ok(()),
+        Err(e) => {
+            return Err((
+                e["code"]
+                    .as_str()
+                    .unwrap_or("native_cli_invalid")
+                    .to_owned(),
+                "原生 CLI 缺失或不匹配，请先同步内核。".into(),
+            ));
+        }
+        Ok(None) => {}
+    }
     let owner_ids = || {
         let o =
             vm2_slot::owner::slot_runtime_owner(&vm2_slot::json_bridge::from_serde(vm), slot_env);

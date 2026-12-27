@@ -509,6 +509,17 @@ impl WrapFiles {
             .join(id)
             .join("cli-home")
             .join(".kin");
+        // An installed ARM64 launcher is not a portable template, even after an env change.
+        use std::io::Read;
+        let mut prefix = [0; 32];
+        if fs::symlink_metadata(src.join(WRAP_CLI_BIN)).is_ok_and(|m| m.is_file())
+            && fs::File::open(src.join(WRAP_CLI_BIN))
+                .and_then(|mut f| f.read_exact(&mut prefix))
+                .is_ok()
+            && prefix.starts_with(b"#!/bin/sh\n# native-cli bundle:")
+        {
+            return json!({ "ok": false, "code": "native_cli_capture_unsupported", "error": "Do not promote a native slot into the portable template" });
+        }
         let status = inspect_wrap_cli_dir(&src.to_string_lossy());
         if status["ok"] != Value::Bool(true) {
             return json!({

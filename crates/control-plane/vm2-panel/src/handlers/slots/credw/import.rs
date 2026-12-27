@@ -18,9 +18,8 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use vm2_oauth::import::{AUTH_PASTE_ERROR, ImportPlan, has_authorization_paste, plan_import};
 use vm2_oauth::lifecycle::{CredentialLoaded, TrackerCall};
-use vm2_oauth::mode::looks_like_console_api_key;
-use vm2_oauth::setup_token::looks_like_official_setup_token;
 use vm2_slot::json_bridge::from_serde;
 
 fn first<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a Value> {
@@ -32,13 +31,6 @@ fn first_str(body: &Value, keys: &[&str]) -> String {
     first(body, keys)
         .map(|v| string_or_empty(Some(v)))
         .unwrap_or_default()
-}
-
-fn or_null(body: &Value, k: &str) -> Value {
-    body.get(k)
-        .filter(|v| truthy(Some(v)))
-        .cloned()
-        .unwrap_or(Value::Null)
 }
 
 /// `userMissesVmId(req, projectRoot, id)` (admin/panel-tenant.mjs:25).
@@ -360,17 +352,9 @@ pub async fn import(
             }
         };
     }
-    let key_probe = [&api_key_raw, &session_key, &access_token]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_default();
-    let wants_api_key = looks_like_console_api_key(Some(&json!(key_probe)))
-        || requested == "apikey"
-        || requested == "console";
-    let has_export = export_doc.is_some();
-    if !wants_api_key && session_key.is_empty() && !has_export && access_token.is_empty() {
-        return msg(400, "sessionKey or access_token required");
+    let plan = plan_import(&body, export_doc.is_some(), cx.now());
+    if let ImportPlan::Reject(message) = &plan {
+        return msg(400, message);
     }
     let proxy_url = match cx.rt.require_slot_proxy(&existing, &body) {
         Ok(u) => u,
@@ -379,115 +363,43 @@ pub async fn import(
             return err(r.status, code, &r.message);
         }
     };
-    let scope_inference = string_or_empty(body.get("scope")).to_lowercase() == "inference";
-    let inference = matches!(
-        requested.as_str(),
-        "inference" | "setup-token" | "setup_token"
-    ) || scope_inference;
     let mut from_vm = false;
     let mut attempt = None;
-    let mut oauth = if wants_api_key
-        && (!api_key_raw.is_empty()
-            || !session_key.is_empty()
-            || !access_token.is_empty()
-            || export_doc.is_none())
-    {
-        let key = trim(&key_probe).to_owned();
-        if !looks_like_console_api_key(Some(&json!(key))) {
-            return msg(400, "需要 sk-ant-api03-… Console API Key");
-        }
-        let mut o = Map::new();
-        o.insert("type".into(), json!("apikey"));
-        o.insert("mode".into(), json!("apikey"));
-        o.insert("api_key".into(), json!(key));
-        o.insert("access_token".into(), json!(key));
-        o.insert(
-            "base_url".into(),
-            first(&body, &["base_url", "baseUrl"])
-                .cloned()
-                .unwrap_or(json!("https://api.anthropic.com")),
-        );
-        o.insert("source".into(), json!("console-api-key"));
-        if let Some(s) = first(&body, &["auth_scheme", "authScheme"]) {
-            o.insert("auth_scheme".into(), s.clone());
-        }
-        Value::Object(o)
-    } else if !session_key.is_empty() {
-        let grant = match cx
-            .rt
-            .session_key_to_oauth(&existing, trim(&session_key), inference)
-            .await
-        {
-            Ok(g) => g,
-            Err(e) => return import_failure(e.code.as_deref(), &e.message),
-        };
-        from_vm = !grant.on_controller;
-        attempt = grant.attempt;
-        let mut o = grant.oauth;
-        if inference && let Some(m) = o.as_object_mut() {
-            m.insert("type".into(), json!("setup-token"));
-            m.insert("mode".into(), json!("setup-token"));
-            m.insert("oauth_registration".into(), json!("console"));
-        }
-        o
-    } else if let Some(doc) = &export_doc {
-        sub2api_account_to_oauth(doc, &existing, cx.now())
-    } else if !access_token.is_empty() {
-        let mut o = Map::new();
-        o.insert("access_token".into(), json!(trim(&access_token)));
-        o.insert("refresh_token".into(), or_null(&body, "refresh_token"));
-        o.insert("expires_at".into(), or_null(&body, "expires_at"));
-        o.insert("email".into(), or_null(&body, "email"));
-        o.insert("account_uuid".into(), or_null(&body, "account_uuid"));
-        o.insert("org_uuid".into(), or_null(&body, "org_uuid"));
-        o.insert(
-            "scope".into(),
-            body.get("scope")
-                .filter(|v| truthy(Some(v)))
-                .cloned()
-                .unwrap_or(if inference {
-                    json!("user:inference")
-                } else {
-                    Value::Null
-                }),
-        );
-        let source = |d: &str| {
-            body.get("source")
-                .filter(|v| truthy(Some(v)))
-                .cloned()
-                .unwrap_or(json!(d))
-        };
-        o.insert(
-            "source".into(),
-            source(if inference {
-                "claude-setup-token"
-            } else {
-                "access-token"
-            }),
-        );
-        let rt_text = string_or_empty(body.get("refresh_token").filter(|v| truthy(Some(v))));
-        if looks_like_official_setup_token(&access_token)
-            || (inference && trim(&rt_text).is_empty())
-        {
-            o.insert("type".into(), json!("official-setup-token"));
-            o.insert("mode".into(), json!("official-setup-token"));
-            o.insert("refresh_token".into(), json!(""));
-            o.insert("scope".into(), json!("user:inference"));
-            o.insert("source".into(), source("claude-setup-token"));
-            if !truthy(o.get("expires_at")) {
-                o.insert(
-                    "expires_at".into(),
-                    json!(cx.now() + 365 * 24 * 60 * 60 * 1000),
-                );
+    let mut oauth = match plan {
+        ImportPlan::Direct(o) => o,
+        ImportPlan::SessionKey {
+            session_key,
+            inference,
+        } => {
+            let grant = match cx
+                .rt
+                .session_key_to_oauth(&existing, trim(&session_key), inference)
+                .await
+            {
+                Ok(g) => g,
+                Err(e) => return import_failure(e.code.as_deref(), &e.message),
+            };
+            from_vm = !grant.on_controller;
+            attempt = grant.attempt;
+            let mut o = grant.oauth;
+            if inference && let Some(m) = o.as_object_mut() {
+                m.insert("type".into(), json!("setup-token"));
+                m.insert("mode".into(), json!("setup-token"));
+                m.insert("oauth_registration".into(), json!("console"));
             }
-        } else if inference {
-            o.insert("type".into(), json!("setup-token"));
-            o.insert("mode".into(), json!("setup-token"));
+            o
         }
-        Value::Object(o)
-    } else {
-        return msg(400, "sessionKey or access_token required");
+        ImportPlan::Sub2apiExport => sub2api_account_to_oauth(
+            export_doc.as_ref().expect("export selected"),
+            &existing,
+            cx.now(),
+        ),
+        ImportPlan::Reject(_) => unreachable!(),
     };
+    if has_authorization_paste(&oauth) {
+        return msg(400, AUTH_PASTE_ERROR);
+    }
+    let wants_api_key = oauth.get("type").and_then(Value::as_str) == Some("apikey");
     if let Some(s) = first(&body, &["auth_scheme", "authScheme"]) {
         if let Some(m) = oauth.as_object_mut() {
             m.insert("auth_scheme".into(), s.clone());

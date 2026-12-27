@@ -14,6 +14,7 @@ import {
   importMethodsFor,
   importSurfaceFor,
   importTypeFor,
+  isAuthorizationPaste,
   oauthFlavorFor,
   resolveImportMethod,
   setupTokenAuthLinkHint,
@@ -257,6 +258,9 @@ function ClaudeCredentialPanel({
     onError: (e: Error) => toast.error(importErrorMessage(e)),
   })
 
+  const invalidPaste = kind !== 'apikey' && isAuthorizationPaste(sessionKey)
+  const pasteHint =
+    '请在授权链接页面兑换授权码，不要把授权码或链接当作 Token 导入。'
   const importCred = useMutation({
     meta: { vmWrite: true },
     mutationFn: () => {
@@ -271,8 +275,8 @@ function ClaudeCredentialPanel({
         const type = importTypeFor(kind)
         if (type) {
           body.type = type
-          body.scope = 'inference'
         }
+        if (invalidPaste) throw new Error(pasteHint)
         const value = sessionKey.trim()
         // 前缀决定分支：sk-ant-sid 走 cookie 换票，否则按 access token 落盘
         if (SESSION_KEY_PREFIX.test(value)) body.session_key = value
@@ -288,8 +292,9 @@ function ClaudeCredentialPanel({
       setApiKey('')
       setSessionKey('')
       await invalidate()
-      toast.success('凭证已导入并同步到 VM 客户端')
-      onCommitted?.(d, vmId, '已导入并同步')
+      const message = '凭证已保存并同步，不代表认证已通过。'
+      toast.success(message)
+      onCommitted?.(d, vmId, message)
     },
     onError: (e: Error) => toast.error(importErrorMessage(e)),
   })
@@ -401,21 +406,23 @@ function ClaudeCredentialPanel({
             placeholder='sk-ant-sid01-… 或 access token，不会回显'
           />
           <Hint>
-            {kind === 'setup-token'
-              ? !sessionKey.trim()
-                ? 'sessionKey 经槽出口申请完整 OAuth 权限（含 profile、inference、sessions），换票后采集身份。以 Setup Token 模式运行，不跑官方初装；直接粘贴 access token 不增加权限。'
-                : SESSION_KEY_PREFIX.test(sessionKey.trim())
-                  ? '识别为 sessionKey，将申请完整 OAuth 权限、换票后采集身份，以 Setup Token 模式运行。'
-                  : '识别为 access token，将按 Setup Token 直接落盘，不增加权限。'
-              : !sessionKey.trim()
-                ? 'sk-ant-sid 经槽出口申请完整 OAuth 权限、换票后采集身份；其它值按 access token 直接落盘，不增加权限。'
-                : SESSION_KEY_PREFIX.test(sessionKey.trim())
-                  ? '识别为 sessionKey，将申请完整 OAuth 权限、换票后采集身份。'
-                  : '识别为 access token，将直接落盘，不增加权限。'}
+            {invalidPaste
+              ? pasteHint
+              : kind === 'setup-token'
+                ? !sessionKey.trim()
+                  ? 'sessionKey 经槽出口申请完整 OAuth 权限（含 profile、inference、sessions），换票后采集身份。以 Setup Token 模式运行，不跑官方初装；直接粘贴 access token 不增加权限。'
+                  : SESSION_KEY_PREFIX.test(sessionKey.trim())
+                    ? '识别为 sessionKey，将申请完整 OAuth 权限、换票后采集身份，以 Setup Token 模式运行。'
+                    : '识别为 access token，将按 Setup Token 直接落盘，不增加权限。'
+                : !sessionKey.trim()
+                  ? 'sk-ant-sid 经槽出口申请完整 OAuth 权限、换票后采集身份；其它值按 access token 直接落盘，不增加权限。'
+                  : SESSION_KEY_PREFIX.test(sessionKey.trim())
+                    ? '识别为 sessionKey，将申请完整 OAuth 权限、换票后采集身份。'
+                    : '识别为 access token，将直接落盘，不增加权限。'}
           </Hint>
           <Button
             size='sm'
-            disabled={!sessionKey.trim() || busy}
+            disabled={!sessionKey.trim() || invalidPaste || busy}
             loading={importCred.isPending}
             onClick={() => importCred.mutate()}
           >

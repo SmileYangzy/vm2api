@@ -29,7 +29,7 @@ pub struct ShellLaunch {
 
 /// `panelShellLaunch(cliBin, { homeDir })`; `Err` = Node's thrown message.
 pub fn panel_shell_launch(cli_bin: &str, home_dir: Option<&str>) -> Result<ShellLaunch, String> {
-    if !cli_bin.starts_with('/') || cli_bin.contains(['\n', '\r', '\0']) {
+    if (!cli_bin.is_empty() && !cli_bin.starts_with('/')) || cli_bin.chars().any(char::is_control) {
         return Err("invalid Claude CLI path".into());
     }
     // `String(homeDir || DEFAULT_SLOT_HOME)`.
@@ -51,9 +51,13 @@ pub fn panel_shell_launch(cli_bin: &str, home_dir: Option<&str>) -> Result<Shell
         "export USER_TYPE=external".to_string(),
         r#"mkdir -p "$CLAUDE_CONFIG_DIR""#.to_string(),
         r#"if [ ! -e "$HOME/.claude.json" ] && [ -f "$CLAUDE_CONFIG_DIR/.claude.json" ]; then ln -s .claude/.claude.json "$HOME/.claude.json" 2>/dev/null || true; fi"#.to_string(),
-        format!(
-            r#"claude() {{ case "$1:$2" in auth:login|setup-token:*) echo "请在面板账号页重新授权，再使用 /sync 同步凭证" >&2; return 2 ;; esac; export HOME="${{HOME:-{safe_home}}}"; export CLAUDE_CONFIG_DIR="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"; if [ -x {q} ]; then {q} "$@"; else echo "原生 Claude Code 未安装，请同步客户端" >&2; return 127; fi; }}"#
-        ),
+        if cli_bin.is_empty() {
+            r#"claude() { echo "原生 CLI 缺失或不匹配，请先同步内核。" >&2; return 127; }"#.to_string()
+        } else {
+            format!(
+                r#"claude() {{ case "$1:$2" in auth:login|setup-token:*) echo "请在面板账号页重新授权，再使用 /sync 同步凭证" >&2; return 2 ;; esac; export HOME="${{HOME:-{safe_home}}}"; export CLAUDE_CONFIG_DIR="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"; if [ -x {q} ]; then {q} "$@"; else echo "原生 Claude Code 未安装，请同步客户端" >&2; return 127; fi; }}"#
+            )
+        },
         r#"cc() { claude "$@"; }"#.to_string(),
         r#"usage() { claude /usage "$@"; }"#.to_string(),
         r#"if [ -n "${BASH_VERSION:-}" ]; then eval '/usage() { usage "$@"; }'; fi"#.to_string(),
@@ -79,9 +83,41 @@ pub fn reap_argv(token: &str, session_cli: &str) -> Vec<String> {
     vec![
         "/bin/sh".into(),
         "-c".into(),
-        REAP_SCRIPT.into(),
+        if session_cli.is_empty() {
+            // An empty shell glob would otherwise match every marked process as a CLI.
+            REAP_SCRIPT.replace(r#"|*"$2"*"#, "")
+        } else {
+            REAP_SCRIPT.into()
+        },
         "reap".into(),
         token.into(),
         session_cli.into(),
     ]
+}
+
+#[cfg(test)]
+#[test]
+fn unavailable_cli_keeps_shell_and_returns_127() {
+    let launch = panel_shell_launch("", None).unwrap();
+    let function = launch
+        .rc
+        .lines()
+        .find(|s| s.starts_with("claude() "))
+        .unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("{function}\nclaude --version")])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("同步内核"));
+    assert!(!reap_argv("demo", "")[2].contains(r#"*"$2"*"#));
+    for bad in [
+        "relative",
+        "/bad\npath",
+        "/bad\rpath",
+        "/bad\0path",
+        "/bad\tpath",
+    ] {
+        assert!(panel_shell_launch(bad, None).is_err());
+    }
 }

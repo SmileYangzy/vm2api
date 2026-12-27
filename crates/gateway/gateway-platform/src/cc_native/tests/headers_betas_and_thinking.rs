@@ -1,16 +1,16 @@
 use super::super::headers::{
-    BETA_ADVANCED_TOOL_USE, BETA_COMPACT_20260112, BETA_COMPACT_20260904, BETA_CONTEXT_1M,
-    BETA_EFFORT, BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INTERLEAVED_THINKING,
-    BETA_PER_TURN_CONTROL, BETA_SERVER_SIDE_FALLBACK, BETA_SERVER_SIDE_FALLBACK_DEFAULT,
-    BETA_STRUCTURED_OUTPUTS, BETA_THINKING_BINDING, BETA_THINKING_DISPLAY_UPDATES,
-    BETA_TOOL_PROVENANCE, HAIKU_4_5_11_BETAS,
+    BETA_ADVANCED_TOOL_USE, BETA_ADVISOR_TOOL, BETA_COMPACT_20260112, BETA_COMPACT_20260904,
+    BETA_CONTEXT_1M, BETA_EFFORT, BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT,
+    BETA_INTERLEAVED_THINKING, BETA_PER_TURN_CONTROL, BETA_SERVER_SIDE_FALLBACK,
+    BETA_SERVER_SIDE_FALLBACK_DEFAULT, BETA_STRUCTURED_OUTPUTS, BETA_THINKING_BINDING,
+    BETA_THINKING_DISPLAY_UPDATES, BETA_TOOL_PROVENANCE, HAIKU_4_5_11_BETAS,
 };
 use super::super::protocol::{
     resolve_cc_max_tokens, sanitize_turn_output_config, supports_adaptive_thinking,
 };
 use super::super::{
-    CC_2_1_337_SYSTEM_2_HARNESS, CcNativeBuilder, CcNativeMessagesPayload,
-    build_ordered_anthropic_betas,
+    CC_2_1_337_SYSTEM_2_HARNESS, CcNativeBuildOptions, CcNativeBuilder, CcNativeMessagesPayload,
+    CcThinkingDisplayMode, build_ordered_anthropic_betas,
 };
 use crate::PlatformBuilder;
 use compact_str::CompactString;
@@ -1372,4 +1372,534 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
             "raw_model={raw_model}"
         );
     }
+}
+
+#[test]
+fn cc_thinking_display_from_routing_compat_matches_node_semantics() {
+    assert_eq!(
+        CcThinkingDisplayMode::from_routing_compat(&json!({})),
+        CcThinkingDisplayMode::Summarized
+    );
+    assert_eq!(
+        CcThinkingDisplayMode::from_routing_compat(&json!({ "compatibility": {} })),
+        CcThinkingDisplayMode::Summarized
+    );
+    assert_eq!(
+        CcThinkingDisplayMode::from_routing_compat(&json!({
+            "compatibility": { "thinking_display": "summarized" }
+        })),
+        CcThinkingDisplayMode::Summarized
+    );
+    assert_eq!(
+        CcThinkingDisplayMode::from_routing_compat(&json!({
+            "compatibility": { "thinking_display": "  Passthrough " }
+        })),
+        CcThinkingDisplayMode::Passthrough
+    );
+    assert_eq!(
+        CcThinkingDisplayMode::from_routing_compat(&json!({
+            "compatibility": { "thinking_display": "unknown" }
+        })),
+        CcThinkingDisplayMode::Summarized
+    );
+}
+
+#[test]
+fn cc_native_thinking_display_summarized_rewrites_hidden_displays_before_betas() {
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-wrap");
+    let make_req = |model: &str, thinking: ThinkingMode| {
+        let mut req =
+            NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, model, false));
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.params.max_tokens = Some(16_000);
+        req.params.thinking = thinking;
+        req.after_parse();
+        req
+    };
+    let summarized_opts = CcNativeBuildOptions {
+        thinking_display: CcThinkingDisplayMode::Summarized,
+        ..CcNativeBuildOptions::default()
+    };
+
+    for mode in [
+        ThinkingMode::Adaptive {
+            display: Some("omitted".into()),
+        },
+        ThinkingMode::Adaptive {
+            display: Some("updates".into()),
+        },
+        ThinkingMode::Adaptive { display: None },
+        ThinkingMode::Unspecified,
+        ThinkingMode::Enabled {
+            budget_tokens: Some(4096),
+            display: Some("omitted".into()),
+        },
+    ] {
+        let draft = AttemptDraft::from_shared(Arc::new(make_req("claude-opus-5-5", mode)));
+        let out = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &summarized_opts)
+            .unwrap();
+        let th = out.payload.thinking.as_ref().expect("thinking present");
+        assert_eq!(th["display"], "summarized", "got thinking={th}");
+        let beta = out
+            .headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            !beta.contains(BETA_THINKING_DISPLAY_UPDATES),
+            "summarized must omit thinking-display-updates beta: {beta}"
+        );
+    }
+
+    // Disabled thinking stays absent.
+    let dis_draft = AttemptDraft::from_shared(Arc::new(make_req(
+        "claude-opus-5-5",
+        ThinkingMode::Disabled,
+    )));
+    let dis_out = CcNativeBuilder
+        .fill_with_options(&dis_draft, &ctx, &summarized_opts)
+        .unwrap();
+    assert!(dis_out.payload.thinking.is_none());
+
+    // Legacy Haiku does not get a `display` field injected.
+    let legacy_draft = AttemptDraft::from_shared(Arc::new(make_req(
+        "claude-3-5-haiku-20241022",
+        ThinkingMode::Enabled {
+            budget_tokens: Some(2048),
+            display: None,
+        },
+    )));
+    let legacy_out = CcNativeBuilder
+        .fill_with_options(&legacy_draft, &ctx, &summarized_opts)
+        .unwrap();
+    assert!(
+        legacy_out
+            .payload
+            .thinking
+            .as_ref()
+            .and_then(|t| t.get("display"))
+            .is_none()
+    );
+
+    // CC native normalizes `between_tools` before applying the display policy.
+    let bt_draft = AttemptDraft::from_shared(Arc::new(make_req(
+        "claude-sonnet-5-5",
+        ThinkingMode::BetweenTools {
+            budget_tokens: Some(2048),
+            display: Some("omitted".into()),
+        },
+    )));
+    let bt_out = CcNativeBuilder
+        .fill_with_options(&bt_draft, &ctx, &summarized_opts)
+        .unwrap();
+    assert_eq!(
+        bt_out.payload.thinking,
+        Some(json!({ "type": "adaptive", "display": "summarized" }))
+    );
+    assert!(
+        !bt_out.headers["anthropic-beta"]
+            .to_str()
+            .unwrap()
+            .contains(BETA_THINKING_DISPLAY_UPDATES)
+    );
+    let bt_pass = CcNativeBuilder
+        .fill_with_options(&bt_draft, &ctx, &CcNativeBuildOptions::default())
+        .unwrap();
+    assert_eq!(
+        bt_pass.payload.thinking,
+        Some(json!({ "type": "adaptive", "display": "omitted" }))
+    );
+
+    // `strict_passthrough: true` leaves caller display untouched even under Summarized.
+    let strict_opts = CcNativeBuildOptions {
+        thinking_display: CcThinkingDisplayMode::Summarized,
+        strict_passthrough: true,
+        ..CcNativeBuildOptions::default()
+    };
+    let strict_draft = AttemptDraft::from_shared(Arc::new(make_req(
+        "claude-opus-5-5",
+        ThinkingMode::Adaptive {
+            display: Some("omitted".into()),
+        },
+    )));
+    let strict_out = CcNativeBuilder
+        .fill_with_options(&strict_draft, &ctx, &strict_opts)
+        .unwrap();
+    assert_eq!(
+        strict_out.payload.thinking.as_ref().unwrap()["display"],
+        "omitted"
+    );
+
+    // `Passthrough` mode preserves caller `omitted` and `updates` (with beta).
+    let pass_opts = CcNativeBuildOptions {
+        thinking_display: CcThinkingDisplayMode::Passthrough,
+        ..CcNativeBuildOptions::default()
+    };
+    let pass_omitted = CcNativeBuilder
+        .fill_with_options(&strict_draft, &ctx, &pass_opts)
+        .unwrap();
+    assert_eq!(
+        pass_omitted.payload.thinking.as_ref().unwrap()["display"],
+        "omitted"
+    );
+    let upd_draft = AttemptDraft::from_shared(Arc::new(make_req(
+        "claude-opus-5-5",
+        ThinkingMode::Adaptive {
+            display: Some("updates".into()),
+        },
+    )));
+    let pass_upd = CcNativeBuilder
+        .fill_with_options(&upd_draft, &ctx, &pass_opts)
+        .unwrap();
+    assert_eq!(
+        pass_upd.payload.thinking.as_ref().unwrap()["display"],
+        "updates"
+    );
+    assert!(
+        pass_upd
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(BETA_THINKING_DISPLAY_UPDATES)
+    );
+}
+
+#[test]
+fn cc_native_adaptive_open_loop_preserves_summarized_thinking_when_tool_turn_skipped_thinking() {
+    use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-wrap");
+    let summarized_opts = CcNativeBuildOptions {
+        thinking_display: CcThinkingDisplayMode::Summarized,
+        ..CcNativeBuildOptions::default()
+    };
+
+    // 1. Opus 5.5 explicit adaptive open tool loop where earlier assistant turns legitimately
+    //    skipped thinking on trivial tool calls (`Read` / `text + Bash`): MUST preserve
+    //    `thinking: {"type":"adaptive","display":"summarized"}` and `interleaved-thinking`,
+    //    and MUST omit `thinking-display-updates-2026-08-18`.
+    let raw_no_thinking_tool_loop = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64000,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "output_config": { "effort": "max" },
+        "messages": [
+            { "role": "user", "content": "Inspect files and run experiment" },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": {} }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "ok" }
+            ]},
+            { "role": "assistant", "content": [
+                { "type": "text", "text": "Running next command." },
+                { "type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {} }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_2", "content": "done" }
+            ]}
+        ]
+    }))
+    .unwrap();
+    let req_adaptive = AnthropicWireParser
+        .parse_normalized(&raw_no_thinking_tool_loop, &HeaderMap::new())
+        .unwrap();
+    let draft_adaptive = AttemptDraft::from_shared(Arc::new(req_adaptive));
+    let out_adaptive = CcNativeBuilder
+        .fill_with_options(&draft_adaptive, &ctx, &summarized_opts)
+        .unwrap();
+    assert_eq!(
+        out_adaptive.payload.thinking,
+        Some(json!({ "type": "adaptive", "display": "summarized" })),
+        "adaptive open loop with no-thinking tool turn must keep summarized adaptive thinking"
+    );
+    let betas = out_adaptive
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        betas.contains(BETA_INTERLEAVED_THINKING),
+        "adaptive open loop must keep interleaved-thinking beta: {betas}"
+    );
+    assert!(
+        !betas.contains(BETA_THINKING_DISPLAY_UPDATES),
+        "summarized mode must omit thinking-display-updates beta: {betas}"
+    );
+
+    // 2a. Signature-repair retry (`needs_signature_strip == true` AND
+    //     `preserve_thinking_signatures == false`) STILL falls back to full open-loop guard
+    //     and drops thinking + interleaved-thinking beta cleanly.
+    let mut repair_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-wrap");
+    repair_ctx.needs_signature_strip = true;
+    let out_repair = CcNativeBuilder
+        .fill_with_options(&draft_adaptive, &repair_ctx, &summarized_opts)
+        .unwrap();
+    assert!(out_repair.payload.thinking.is_none());
+    let repair_betas = out_repair
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(!repair_betas.contains(BETA_INTERLEAVED_THINKING));
+
+    // 2b. Purified long-lived session (`sticky_generation > 1` -> `session_purified == true`
+    //     and `needs_signature_strip == true`) while `preserve_thinking_signatures == true`
+    //     (not a 400 signature-repair retry) MUST keep summarized adaptive thinking!
+    let mut purified_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-wrap");
+    purified_ctx.session_purified = true;
+    purified_ctx.needs_signature_strip = true;
+    let mut draft_preserved = AttemptDraft::from_shared(Arc::new(
+        AnthropicWireParser
+            .parse_normalized(&raw_no_thinking_tool_loop, &HeaderMap::new())
+            .unwrap(),
+    ));
+    draft_preserved.preserve_thinking_signatures = true;
+    let out_purified = CcNativeBuilder
+        .fill_with_options(&draft_preserved, &purified_ctx, &summarized_opts)
+        .unwrap();
+    assert_eq!(
+        out_purified.payload.thinking,
+        Some(json!({ "type": "adaptive", "display": "summarized" })),
+        "purified session with preserve_thinking_signatures=true must keep summarized adaptive thinking"
+    );
+    assert!(
+        out_purified
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(BETA_INTERLEAVED_THINKING)
+    );
+
+    // 3. Explicit UNSIGNED `thinking` block inside an adaptive open loop STILL downgrades.
+    let raw_unsigned_block = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64000,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "messages": [
+            { "role": "user", "content": "Check" },
+            { "role": "assistant", "content": [
+                { "type": "thinking", "thinking": "unsigned" },
+                { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": {} }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "ok" }
+            ]}
+        ]
+    }))
+    .unwrap();
+    let req_unsigned = AnthropicWireParser
+        .parse_normalized(&raw_unsigned_block, &HeaderMap::new())
+        .unwrap();
+    let out_unsigned = CcNativeBuilder
+        .fill_with_options(
+            &AttemptDraft::from_shared(Arc::new(req_unsigned)),
+            &ctx,
+            &summarized_opts,
+        )
+        .unwrap();
+    assert!(out_unsigned.payload.thinking.is_none());
+
+    // 4. Legacy `enabled` thinking with explicit `budget_tokens` STILL enforces signed thinking
+    //    on every open-loop assistant turn.
+    let raw_enabled_loop = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64000,
+        "thinking": { "type": "enabled", "budget_tokens": 4096 },
+        "messages": [
+            { "role": "user", "content": "Check" },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": {} }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "ok" }
+            ]}
+        ]
+    }))
+    .unwrap();
+    let req_enabled = AnthropicWireParser
+        .parse_normalized(&raw_enabled_loop, &HeaderMap::new())
+        .unwrap();
+    let out_enabled = CcNativeBuilder
+        .fill_with_options(
+            &AttemptDraft::from_shared(Arc::new(req_enabled)),
+            &ctx,
+            &summarized_opts,
+        )
+        .unwrap();
+    assert!(out_enabled.payload.thinking.is_none());
+
+    // 5. Open tool loop containing Anthropic hosted/provider opaque blocks (e.g.
+    //    `server_tool_use` + `web_search_tool_result` + `tool_use` -> `tool_result`) MUST NOT
+    //    be misclassified as unsigned thinking; thinking + interleaved-thinking stay active.
+    let raw_server_tool_loop = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64000,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "messages": [
+            { "role": "user", "content": "Search and read file" },
+            { "role": "assistant", "content": [
+                { "type": "thinking", "thinking": "Let me search first.", "signature": "ErUBCkYICBgCIkA_valid_anthropic_sig_0001" },
+                { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "vm2api" } },
+                { "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [] },
+                { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": {} }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_1", "content": "ok" }
+            ]}
+        ]
+    }))
+    .unwrap();
+    let req_server_tool = AnthropicWireParser
+        .parse_normalized(&raw_server_tool_loop, &HeaderMap::new())
+        .unwrap();
+    let out_server_tool = CcNativeBuilder
+        .fill_with_options(
+            &AttemptDraft::from_shared(Arc::new(req_server_tool)),
+            &ctx,
+            &summarized_opts,
+        )
+        .unwrap();
+    assert_eq!(
+        out_server_tool.payload.thinking,
+        Some(json!({ "type": "adaptive", "display": "summarized" })),
+        "valid Anthropic web_search_tool_result opaque block must not downgrade adaptive thinking"
+    );
+    let assistant_block_types = |messages: &[Value]| -> Vec<String> {
+        messages
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter_map(|b| b.get("type").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    };
+
+    assert!(
+        out_server_tool
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(BETA_INTERLEAVED_THINKING)
+    );
+    let server_tool_types = assistant_block_types(&out_server_tool.payload.messages);
+    assert!(server_tool_types.iter().any(|t| t == "server_tool_use"));
+    assert!(
+        server_tool_types
+            .iter()
+            .any(|t| t == "web_search_tool_result")
+    );
+
+    // 6. Advisor opaque history (`server_tool_use(advisor)` + `advisor_tool_result`): allowed
+    //    normally, downgraded when `advisor-tool-2026-03-01` is sticky-rejected.
+    let raw_advisor_loop = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64000,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "messages": [
+            { "role": "user", "content": "Consult advisor and run tool" },
+            { "role": "assistant", "content": [
+                { "type": "thinking", "thinking": "Asking advisor.", "signature": "ErUBCkYICBgCIkA_valid_anthropic_sig_0002" },
+                { "type": "server_tool_use", "id": "srvtoolu_adv", "name": "advisor", "input": {} },
+                { "type": "advisor_tool_result", "tool_use_id": "srvtoolu_adv", "content": { "type": "advisor_result", "text": "ok" } },
+                { "type": "tool_use", "id": "toolu_2", "name": "Read", "input": {} }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_2", "content": "ok" }
+            ]}
+        ]
+    }))
+    .unwrap();
+    let req_advisor = AnthropicWireParser
+        .parse_normalized(&raw_advisor_loop, &HeaderMap::new())
+        .unwrap();
+    let draft_advisor = AttemptDraft::from_shared(Arc::new(req_advisor));
+    let out_advisor_ok = CcNativeBuilder
+        .fill_with_options(&draft_advisor, &ctx, &summarized_opts)
+        .unwrap();
+    assert_eq!(
+        out_advisor_ok.payload.thinking,
+        Some(json!({ "type": "adaptive", "display": "summarized" }))
+    );
+    let advisor_ok_types = assistant_block_types(&out_advisor_ok.payload.messages);
+    assert!(advisor_ok_types.iter().any(|t| t == "server_tool_use"));
+    assert!(advisor_ok_types.iter().any(|t| t == "advisor_tool_result"));
+    let mut rejected_advisor_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-wrap");
+    rejected_advisor_ctx
+        .sticky_rejected_betas
+        .push(BETA_ADVISOR_TOOL.to_owned());
+    let out_advisor_rejected = CcNativeBuilder
+        .fill_with_options(&draft_advisor, &rejected_advisor_ctx, &summarized_opts)
+        .unwrap();
+    assert!(out_advisor_rejected.payload.thinking.is_none());
+    let advisor_rej_types = assistant_block_types(&out_advisor_rejected.payload.messages);
+    assert!(!advisor_rej_types.iter().any(|t| t == "server_tool_use"));
+    assert!(!advisor_rej_types.iter().any(|t| t == "advisor_tool_result"));
+
+    // 7. Trailing Assistant with NO `tool_result` (prefill, not an open tool loop) keeps
+    //    legacy strict guard: downgrades thinking and does NOT append synthetic `"Continue."`.
+    let raw_prefill = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64000,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "messages": [
+            { "role": "user", "content": "Return JSON" },
+            { "role": "assistant", "content": "{" }
+        ]
+    }))
+    .unwrap();
+    let req_prefill = AnthropicWireParser
+        .parse_normalized(&raw_prefill, &HeaderMap::new())
+        .unwrap();
+    let out_prefill = CcNativeBuilder
+        .fill_with_options(
+            &AttemptDraft::from_shared(Arc::new(req_prefill)),
+            &ctx,
+            &summarized_opts,
+        )
+        .unwrap();
+    assert!(out_prefill.payload.thinking.is_none());
+    let last_msg = out_prefill.payload.messages.last().unwrap();
+    assert_eq!(last_msg["role"], "assistant");
+
+    // 8. Trailing Assistant prefill AFTER a `tool_result` (`user -> assistant(tool_use) ->
+    //    user(tool_result) -> assistant("{")`) also keeps legacy strict guard: downgrades
+    //    thinking and preserves trailing assistant prefill without appending `"Continue."`.
+    let raw_post_tool_prefill = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64000,
+        "thinking": { "type": "adaptive", "display": "omitted" },
+        "messages": [
+            { "role": "user", "content": "Inspect and return JSON" },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "toolu_p1", "name": "Read", "input": {} }
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_p1", "content": "ok" }
+            ]},
+            { "role": "assistant", "content": "{" }
+        ]
+    }))
+    .unwrap();
+    let req_post_tool_prefill = AnthropicWireParser
+        .parse_normalized(&raw_post_tool_prefill, &HeaderMap::new())
+        .unwrap();
+    let out_post_tool_prefill = CcNativeBuilder
+        .fill_with_options(
+            &AttemptDraft::from_shared(Arc::new(req_post_tool_prefill)),
+            &ctx,
+            &summarized_opts,
+        )
+        .unwrap();
+    assert!(out_post_tool_prefill.payload.thinking.is_none());
+    let last_post_tool_msg = out_post_tool_prefill.payload.messages.last().unwrap();
+    assert_eq!(last_post_tool_msg["role"], "assistant");
 }

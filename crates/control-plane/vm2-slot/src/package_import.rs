@@ -1716,6 +1716,13 @@ fn parse_credential(
         None => export.clone(),
     };
     let oauth = sub2api_account_to_oauth(&source, now_ms);
+    // Package parsing precedes proxy assignment, credential replacement and slot writes.
+    if vm2_oauth::import::has_authorization_paste(&to_serde(&JsValue::Object(oauth.clone()))) {
+        return Err(fail(
+            "authorization_paste",
+            vm2_oauth::import::AUTH_PASTE_ERROR,
+        ));
+    }
     if !truthy(oauth.get("access_token"))
         && !truthy(oauth.get("refresh_token"))
         && !truthy(oauth.get("api_key"))
@@ -4910,5 +4917,27 @@ mod computer_system_import_tests {
         assert!(!out.unwrap().vm.contains_key("computer_source"));
         let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_dir_all(&src);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn package_authorization_paste_fails_during_pure_parse() {
+    for key in [
+        "access_token",
+        "accessToken",
+        "refresh_token",
+        "refreshToken",
+    ] {
+        let mut doc = serde_json::json!({"platform":"anthropic", "export":{"claudeAiOauth":{}}});
+        doc["export"]["claudeAiOauth"][key] = serde_json::json!("demo#state");
+        let raw = from_serde(&doc);
+        let Err(e) = parse_credential(Some(&raw), "anthropic", None, 0) else {
+            panic!("invalid package reached commit")
+        };
+        assert_eq!(e.code, "authorization_paste");
+        assert_eq!(to_serde(&raw), doc);
+        doc["export"]["claudeAiOauth"][key] = serde_json::json!("opaque");
+        assert!(parse_credential(Some(&from_serde(&doc)), "anthropic", None, 0).is_ok());
     }
 }

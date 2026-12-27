@@ -32,7 +32,7 @@ commitImportedOauth → 仅完整 OAuth 运行模式排队官方 Claude Code 初
 |------|------|------|
 | Setup Token + Cookie | `POST /api/panel/vms/import` `{ type: "setup-token", sessionKey }` | `sk-ant-sid*` 经槽位出口取 code，采集身份；落盘后以 Setup Token 运行模式执行，不跑官方初装。浏览器段（organizations + authorize）由独立 Go `kin-oauth-auth` 发出，走 Chrome TLS 指纹；Setup Token 缺少 attestation 时可使用面板配置的 YesCaptcha 兼容服务解码并重试一次。**scope 由 `runtime_mode` 决定，有效期不由我们伪造**：两条路都申请内部 API 支持的完整 5 项（身份链要 `user:profile`；上游 `/v1/oauth/{org}/authorize` 内部接口不支持 `org:create_api_key`），也都不发 `expires_in`，换回来的是上游的短效票；一年期 mint 不在这里铸造（需要时由本地用短效票换）。 |
 | 已有 OAuth → Setup Token | `POST /api/panel/vms/:id/oauth/to-setup-token` | 读 worker 活票，仅切换运行模式；保留 access、refresh、真实过期时间和全部实际 scope。不会凭空增加权限，也不会删 scope。官方一年期 token（`official-setup-token`）不能转。 |
-| 官方 `claude setup-token` | 槽内 PTY / 粘贴一年期 oat | 只有 `user:inference`、无 refresh。落盘 `credential_mode=official-setup-token`，与面板转换的完整 Setup Token 区分。 |
+| 官方 `claude setup-token` | 槽内 PTY / 粘贴一年期 oat | 在「Cookie / Token」中粘贴时按 `setup-token` 保存，不据此认定为官方一年票。未提供 scope 时仅为本地 CLI 补 `user:inference`，不代表上游已验票；未提供到期时间时保持未知。授权链接入口识别的官方票为 `official-setup-token`。 |
 | Claude Code OAuth（默认） | 账号面板 → OAuth → Claude Code 授权 | 打开专用终端，VM 内原生 `claude auth login` 生成链接并处理回调；面板保存并同步结果。登录本身不再设 wall-clock 上限（用户节奏），凭证落盘由 180 秒 commit deadline 兜底（`KIN_LOGIN_COMMIT_DEADLINE_MS`）。 |
 | 通用授权链接 | `POST /api/panel/vms/:id/oauth/generate-auth-url` | Setup Token 面板默认入口（Cookie 保留备选）。CAI 与 Setup Token 都走面板 PKCE 的 CAI 授权链接（`claude.com/cai/oauth/authorize`）；两个 flavor 均申请完整 6 项浏览器 OAuth scope（含 `org:create_api_key` 与 `user:profile`，与官方 CLI `ALL_OAUTH_SCOPES` 对齐），换票都不请求 `expires_in`，经 `platform.claude.com/v1/oauth/token` 拿到短效活票并跑完同一套 6 跳开通序列，Setup Token 落盘为 `mode=setup-token`（`oauth_registration=console`，不跑官方初装）。要求绑定可用出口。 |
 
@@ -88,7 +88,7 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 8. `invalid_grant` 先重读 generation，识别其他路径已完成的竞争刷新。
 9. 上游 401 **不** force-refresh（端点拒票 ≠ 过期；硬刷会把还能用的 grant 烧成 `invalid_grant`）。
 10. 目录 / 模型列表 **不** hop worker `/v1/models`。
-11. 槽内 cli-node（kernel 推理、初装 hello / `/usage` / 常驻、`setup-token`）带 `CLAUDE_CODE_HOST_REFRESH=1` 和 `CLAUDE_CODE_VERSION`：临期或 401 时只重读只读投影的 `credentials.json`，不请求 token 端点，不写回凭证。否则它与控制面同用一个轮换 RT，后到的一方拿 `invalid_grant`，且其写回会丢掉 `kinGeneration`。运维终端使用官方原生 Claude 2.1.321，它不读这个变量，终端不覆盖其版本号。CRAG v2 拉起的那个进程会在连上 `platform.claude.com:443` / `console.anthropic.com:443` 后先写 `KIN-BLOCK\n`；kin-egress 看到标记就关掉连接，不向 SOCKS 拨号。控制面进程内刷新 走面板侧绑定出口，不受槽内 `KIN-BLOCK` 拦截。
+11. 槽内 cli-node（kernel 推理、初装 hello / `/usage` / 常驻、`setup-token`）带 `CLAUDE_CODE_HOST_REFRESH=1` 和 `CLAUDE_CODE_VERSION`：临期或 401 时只重读只读投影的 `credentials.json`，不请求 token 端点，不写回凭证。否则它与控制面同用一个轮换 RT，后到的一方拿 `invalid_grant`，且其写回会丢掉 `kinGeneration`。运维终端选用原生 wrap `cli-node` 时也设置 `CLAUDE_CODE_HOST_REFRESH=1`；专用登录终端不加该变量。CRAG v2 拉起的那个进程会在连上 `platform.claude.com:443` / `console.anthropic.com:443` 后先写 `KIN-BLOCK\n`；kin-egress 看到标记就关掉连接，不向 SOCKS 拨号。控制面进程内刷新 走面板侧绑定出口，不受槽内 `KIN-BLOCK` 拦截。
 
 过期且无 refresh 的槽不入调度池。面板「网页可用」与调度选槽同一套资格。
 
@@ -109,12 +109,12 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 
 登录成功后的凭证回填不等待推理内核就绪，也不为保存凭证重启 VM。面板只显示凭证状态和账号信息；VM 内的原生 CC 继续通过现有相对软链接读取同一份凭证。
 
-此入口使用已装载的签名 CRAG 包内原版 Claude Code，不读取 CRAG 源码，也不回退到 `cli-node`。若缺少原生可执行文件，先按[二进制安装说明](DEPLOY.md#crag-v2-二进制更新)补齐包；仅升级面板 OAuth 代码无需替换已有的同版 CRAG 内核。
+本地 Linux ARM64 Docker 的普通 wrap 槽配置 `KIN_NATIVE_CLI_ROOT` 后，登录和运维终端使用经镜像清单校验的已安装 `cli-node`。v2.0.276 ARM64 镜像的协议规格为 2.1.354，实际 CLI 为 2.1.337，以 `cli-node --version` 为准。其他槽位沿用签名 CRAG 包内的客户端，CRAG 模式不回退到 wrap。若缺少原生可执行文件，先按[二进制安装说明](DEPLOY.md#crag-v2-二进制更新)补齐包；仅升级面板 OAuth 代码无需替换已有的同版 CRAG 内核。
 
 - 原生客户端的 `.credentials.json` 链接到面板管理的 `credentials.json`。显式导入、控制面刷新和手动同步均以面板凭证为准，单向投影到槽位并修复原生客户端软链接，不让槽内旧文件覆盖面板账号。
 - 运维终端在连接时及打开后每 60 秒检查凭证链接，临期时通过控制面现有刷新链路换票并单向投影到槽位。`/sync` 可手动将面板凭证同步到槽位并修复链接，不触发重新授权、不输出 token。若已打开的 CC 仍持有旧凭证，请退出后重开。
-- 终端中的 `claude` / `cc` 始终使用包内原生 CC。本地 Docker / KVM 槽使用 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 Docker 槽使用 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`。本地缺少程序时从已校验发布包暂存原生客户端；缺包或不可执行会报错。
-- 推理使用当前所选内核对应的客户端：标准内核（wrap）启动 `cli-node`，CRAG（`5.0.0`）启动包内原生 CC（历史遗留 `cc` / `cc-node` 已退役，不再用于新部署）。切换时更新 `kernel.json` 的 `claude_bin`；旧的 `KIN_CLAUDE_BIN` 环境变量不覆盖这个选择。OAuth 入口始终使用原生 CC，与推理内核选择无关。
+- 原生 wrap 校验失败时仍可打开运维 shell 排障，`claude` / `cc` 返回 127 并提示同步内核，登录终端拒绝启动。使用 CRAG 包时，本地 Docker / KVM 槽使用 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 Docker 槽使用 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`。本地缺少程序时从已校验发布包暂存原生客户端；缺包或不可执行会报错。
+- 推理使用当前所选内核对应的客户端：标准内核（wrap）启动 `cli-node`，CRAG（`5.0.0`）启动包内原生 CC（历史遗留 `cc` / `cc-node` 已退役，不再用于新部署）。切换时更新 `kernel.json` 的 `claude_bin`；旧的 `KIN_CLAUDE_BIN` 环境变量不覆盖这个选择。OAuth 终端入口按上述规则选择客户端。
 - `/usage`、`/probe`、`/wrap`、`/reload`、`/sync`、`/help`、`/clear` 在 shell 提示符处可用，也支持粘贴后按回车。原生 CC 或其它前台程序运行时，斜杠输入直接交给该程序。
 - `login: true` 票据只打开专用登录终端，不能用于运维 shell。运维终端中的 `claude auth login` / `claude setup-token` 提示回到账号面板。
 

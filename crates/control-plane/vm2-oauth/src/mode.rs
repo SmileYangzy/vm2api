@@ -135,11 +135,12 @@ pub fn credential_mode_from_oauth(oauth: &Value) -> &'static str {
     ])) {
         return CREDENTIAL_APIKEY;
     }
-    if is_official_setup_token_grant(oauth) {
-        return CREDENTIAL_OFFICIAL_SETUP_TOKEN;
-    }
+    // An explicit non-official setup mode must survive the inference-only scope heuristic.
     if labeled == Some(CREDENTIAL_SETUP_TOKEN) {
         return CREDENTIAL_SETUP_TOKEN;
+    }
+    if is_official_setup_token_grant(oauth) {
+        return CREDENTIAL_OFFICIAL_SETUP_TOKEN;
     }
     let scope = scope_text(oauth);
     let flavor = oauth.get("flavor");

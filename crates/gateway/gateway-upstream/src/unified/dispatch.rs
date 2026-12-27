@@ -334,6 +334,10 @@ impl FailoverRunner {
                     eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
+                    thinking_display:
+                        gateway_platform::cc_native::CcThinkingDisplayMode::from_routing_compat(
+                            routing_raw,
+                        ),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
                     session_id_seed: vm_rec
                         .and_then(|v| v.session_id_seed.as_ref())

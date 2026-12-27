@@ -290,10 +290,22 @@ fn desynced_refusal() -> Committed {
     )
 }
 
+fn reject_authorization_paste(oauth: &Value) -> Option<Committed> {
+    vm2_oauth::import::has_authorization_paste(oauth).then(|| {
+        Committed::fail(
+            Some(400),
+            json!({"code":"authorization_paste", "message": vm2_oauth::import::AUTH_PASTE_ERROR}),
+        )
+    })
+}
+
 async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -> Committed {
     let rt = &cx.rt;
     let vm_id = args.vm_id.as_str();
     let oauth = &args.oauth;
+    if let Some(rejected) = reject_authorization_paste(oauth) {
+        return rejected;
+    }
     // SAFEFIX H1: refuse before anything is wiped or written (a native login boots nothing).
     if !args.from_native_login && rt.exit_binding_conflict(existing) {
         return desynced_refusal();
@@ -791,4 +803,29 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
         official_cc_bootstrap: official_cc,
         telemetry_error: None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn edited_authorization_paste_is_rejected_before_runtime_effects() {
+    for key in [
+        "access_token",
+        "accessToken",
+        "refresh_token",
+        "refreshToken",
+    ] {
+        let mut doc = json!({"claudeAiOauth":{}});
+        doc["claudeAiOauth"][key] = json!("demo#state");
+        let original = doc.clone();
+        let oauth = super::edit::parse_credential_edit(&doc, 0).unwrap();
+        let rejected = reject_authorization_paste(&oauth).expect("must reject before commit");
+        assert_eq!(rejected.status, Some(400));
+        assert_eq!(doc, original);
+    }
+    assert!(
+        reject_authorization_paste(
+            &json!({"access_token":"opaque", "base_url":"https://example.invalid"})
+        )
+        .is_none()
+    );
 }

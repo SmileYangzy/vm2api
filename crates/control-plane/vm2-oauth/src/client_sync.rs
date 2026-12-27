@@ -135,9 +135,10 @@ pub async fn reconcile_client_credentials(
             let credential = credfile::read_worker_credential_file(&h1);
             let c = credential.clone().unwrap_or_else(|| json!({}));
             let mode_raw = crate::js::str_or_empty(crate::js::or(&[c.get("type"), c.get("mode")]));
-            let refreshable = mode::can_refresh_credential(&mode_raw);
             let has_access = has_access_presence(&c);
             let has_refresh = has_refresh_presence(&c);
+            let refreshable = mode::can_refresh_credential(&mode_raw)
+                && (!mode::is_setup_token_mode(&mode_raw) || has_refresh);
             if !has_access && !(refresh_in_slot && refreshable && has_refresh) {
                 return json!({ "done": client_credential_required() });
             }
@@ -246,4 +247,58 @@ pub async fn reconcile_client_credentials(
         "refresh_class": if refreshed { "rotated" } else { "already_fresh" },
         "credential": revocation::credential_summary(&live, now),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NoRefresh(AtomicUsize);
+    impl ClientSyncHooks for NoRefresh {
+        fn file_turn<'a>(&'a self, step: TurnStep<'a>) -> BoxFut<'a, Value> {
+            Box::pin(async move { step() })
+        }
+        fn refresh<'a>(&'a self) -> BoxFut<'a, Result<Value, ()>> {
+            panic!("a setup token without a refresh grant cannot rotate")
+        }
+        fn project<'a>(&'a self) -> BoxFut<'a, Result<(), ()>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn now_ms(&self) -> f64 {
+            1_800_000_000_000.0
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_setup_without_refresh_accepts_unknown_expiry_but_rejects_expired() {
+        let home = std::env::temp_dir().join(format!(
+            "vm2-sync-{}-{}",
+            std::process::id(),
+            crate::js::now_ms()
+        ));
+        std::fs::create_dir(&home).unwrap();
+        let hooks = NoRefresh(AtomicUsize::new(0));
+        for (expiry, ok) in [
+            (Value::Null, true),
+            (json!(1_800_000_001), true),
+            (json!(1_799_999_999), false),
+        ] {
+            let cred = json!({"type":"setup-token", "access_token":"offline", "expires_at":expiry});
+            credfile::write_worker_credential_file(&home, &cred, &Default::default())
+                .unwrap()
+                .unwrap();
+            let result = reconcile_client_credentials(Some(&home), true, &hooks).await;
+            assert_eq!(result["ok"], ok);
+            assert_eq!(result["refreshed"], false);
+            if ok {
+                assert!(result.get("error").is_none());
+            } else {
+                assert_eq!(result["status"], 409);
+            }
+        }
+        assert_eq!(hooks.0.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

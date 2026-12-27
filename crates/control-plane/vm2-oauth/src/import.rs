@@ -269,6 +269,13 @@ pub fn persist_oauth_to_vm(
     strip_credential_secrets(&mut claude);
     let c = claude.as_object_mut().expect("object");
     let differs = |k: &str| truthy(n.get(k)) && truthy(prev.get(k)) && n.get(k) != prev.get(k);
+    if opts.operator_import && truthy(n.get("access_token")) {
+        // Replacement credentials must not inherit the previous grant's lifetime or permissions.
+        c.insert("has_refresh".into(), json!(false));
+        for k in ["expires_at", "scope"] {
+            c.shift_remove(k);
+        }
+    }
     if opts.operator_import || differs("account_uuid") || differs("org_uuid") {
         c.shift_remove("subscription_type");
         c.shift_remove("rate_limit_tier");
@@ -310,7 +317,7 @@ pub fn persist_oauth_to_vm(
                 s
             },
         );
-    } else if is_setup_token_mode(mode) {
+    } else if is_setup_token_mode(mode) && n["source"] != "access-token" {
         c.insert("scope".into(), json!("user:inference"));
     }
     if truthy(n.get("source")) {
@@ -589,15 +596,60 @@ fn requested_inference(requested_type: &str, body: &Value) -> bool {
         || js::str_or_empty(body.get("scope")).to_lowercase() == "inference"
 }
 
+/// Authorization callbacks are not bearer credentials. Never echo the paste in errors.
+pub fn is_authorization_paste(value: &str) -> bool {
+    static AUTH_PASTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:https?://|(?:authorization\s+code|code|授权码)\s*[:：]\s*[^\s#]+\s*#\s*[^\s#]+$|[^\s#]+\s*#\s*[^\s#]+$|(?:[a-z0-9.-]+(?::[0-9]+)?)?/(?:oauth2?/authorize|(?:oauth2?/)?callback)(?:[/?#]|$))").expect("regex")
+    });
+    let value = value.trim();
+    let mut params = value
+        .split(['?', '&', '#'])
+        .filter_map(|part| part.split_once('='));
+    AUTH_PASTE.is_match(value)
+        || (params
+            .clone()
+            .any(|(k, v)| k.eq_ignore_ascii_case("code") && !v.is_empty())
+            && params.any(|(k, v)| k.eq_ignore_ascii_case("state") && !v.is_empty()))
+}
+
+/// Check only token fields, never profile strings, proxy URLs or other account metadata.
+pub fn has_authorization_paste(cred: &Value) -> bool {
+    [
+        "access_token",
+        "accessToken",
+        "token",
+        "refresh_token",
+        "refreshToken",
+        "session_key",
+        "sessionKey",
+        "sid",
+        "api_key",
+        "apiKey",
+    ]
+    .iter()
+    .any(|k| {
+        cred.get(*k)
+            .and_then(Value::as_str)
+            .is_some_and(is_authorization_paste)
+    })
+}
+
+pub const AUTH_PASTE_ERROR: &str =
+    "请在授权链接页面兑换授权码，不要把授权码或链接当作 Token 导入。";
+
 /// The pure half of the Claude import route: which credential kind the body carries and its oauth object.
 /// `is_export` is `isSub2apiAccountExport` over `[body.sub2api, body.account, body]`.
-pub fn plan_import(body: &Value, is_export: bool, now_ms: i64) -> ImportPlan {
+pub fn plan_import(body: &Value, is_export: bool, _now_ms: i64) -> ImportPlan {
     let session_key = js::str_or_empty(or(&[
         body.get("sessionKey"),
         body.get("session_key"),
         body.get("sid"),
     ]));
-    let access_token = js::str_or_empty(or(&[body.get("access_token"), body.get("token")]));
+    let access_token = js::str_or_empty(or(&[
+        body.get("access_token"),
+        body.get("accessToken"),
+        body.get("token"),
+    ]));
     let api_key_raw = js::str_or_empty(or(&[body.get("api_key"), body.get("apiKey")]));
     let requested_type = js::str_or_empty(or(&[
         body.get("type"),
@@ -609,6 +661,9 @@ pub fn plan_import(body: &Value, is_export: bool, now_ms: i64) -> ImportPlan {
         .find(|s| !s.is_empty())
         .cloned()
         .unwrap_or_default();
+    if has_authorization_paste(body) {
+        return ImportPlan::Reject(AUTH_PASTE_ERROR.into());
+    }
     let wants_api_key = mode::looks_like_console_api_key(Some(&json!(first)))
         || requested_type.to_lowercase() == "apikey"
         || requested_type.to_lowercase() == "console";
@@ -645,7 +700,7 @@ pub fn plan_import(body: &Value, is_export: bool, now_ms: i64) -> ImportPlan {
         };
     } else if is_export {
         return ImportPlan::Sub2apiExport;
-    } else if !access_token.is_empty() {
+    } else if !access_token.trim().is_empty() {
         let inference = requested_inference(&requested_type, body);
         let nn = |v: Option<&Value>| {
             v.filter(|v| truthy(Some(v)))
@@ -654,35 +709,34 @@ pub fn plan_import(body: &Value, is_export: bool, now_ms: i64) -> ImportPlan {
         };
         let mut o = json!({
             "access_token": access_token.trim(),
-            "refresh_token": nn(body.get("refresh_token")),
-            "expires_at": nn(body.get("expires_at")),
+            "refresh_token": nn(or(&[body.get("refresh_token"), body.get("refreshToken")])),
+            "expires_at": nn(or(&[body.get("expires_at"), body.get("expiresAt")])),
             "email": nn(body.get("email")),
             "account_uuid": nn(body.get("account_uuid")),
             "org_uuid": nn(body.get("org_uuid")),
-            "scope": if truthy(body.get("scope")) { body["scope"].clone() } else if inference { json!("user:inference") } else { Value::Null },
-            "source": if truthy(body.get("source")) { body["source"].clone() } else if inference { json!("claude-setup-token") } else { json!("access-token") },
+            "scope": nn(body.get("scope")),
+            "source": if truthy(body.get("source")) { body["source"].clone() } else { json!("access-token") },
         });
-        let rt_blank = js::str_or_empty(body.get("refresh_token"))
-            .trim()
-            .is_empty();
-        if crate::setup_token::looks_like_official_setup_token(&access_token)
-            || (inference && rt_blank)
+        if let Some(scopes) = body.get("scopes").filter(|v| v.is_array()) {
+            o["scopes"] = scopes.clone();
+        }
+        if let Some(expires_in) = body.get("expires_in") {
+            o["expires_in"] = expires_in.clone();
+        }
+        // A pasted token has no attested issue date. Preserve supplied grant facts,
+        // including a refresh token even if the access token has an OAT prefix.
+        let has_refresh = !js::str_or_empty(o.get("refresh_token")).trim().is_empty();
+        let setup_shape = crate::setup_token::looks_like_official_setup_token(&access_token);
+        let has_scope =
+            truthy(o.get("scope")) || o["scopes"].as_array().is_some_and(|s| !s.is_empty());
+        if inference
+            || (!has_refresh
+                && (mode::is_official_setup_token_grant(&o) || (setup_shape && !has_scope)))
         {
-            o["type"] = json!("official-setup-token");
-            o["mode"] = json!("official-setup-token");
-            o["refresh_token"] = json!("");
-            o["scope"] = json!("user:inference");
-            o["source"] = if truthy(body.get("source")) {
-                body["source"].clone()
-            } else {
-                json!("claude-setup-token")
-            };
-            if !truthy(o.get("expires_at")) {
-                o["expires_at"] = json!(now_ms + 365 * 24 * 60 * 60 * 1000);
-            }
-        } else if inference {
             o["type"] = json!("setup-token");
             o["mode"] = json!("setup-token");
+        } else {
+            o["type"] = json!("oauth");
         }
         o
     } else {
@@ -756,4 +810,164 @@ pub fn should_enrich_identity(
     truthy(oauth.get("access_token"))
         && !wants_api_key
         && (!exchanged_in_slot || (!truthy(oauth.get("email")) && !proxy_url.is_empty()))
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn reject_authorization_paste_before_exchange_or_commit() {
+        for value in [
+            "example-code#example-state",
+            " https://example.invalid/oauth/authorize?state=demo ",
+            "http://localhost:1234/callback?code=example&state=demo",
+            "code=example&state=demo",
+            "?state=s&code=c",
+            "localhost:1234/callback?state=s&code=c",
+            "code=c&scope=x&state=s",
+            "claude.ai/oauth/authorize?client_id=demo",
+            "Authorization code: abc#def",
+            "授权码： abc#def",
+        ] {
+            for key in [
+                "access_token",
+                "accessToken",
+                "token",
+                "session_key",
+                "sessionKey",
+                "sid",
+                "refresh_token",
+                "refreshToken",
+            ] {
+                let mut body = json!({"type":"setup-token", "access_token":"opaque"});
+                body[key] = json!(value);
+                assert!(matches!(
+                    plan_import(&body, false, 0),
+                    ImportPlan::Reject(_)
+                ));
+            }
+        }
+        for value in [
+            "opaque/+==",
+            "a.b.c",
+            "sk-ant-sid01-demo",
+            "sk-ant-api03-demo",
+            "code=only",
+            "state=only",
+            "no-code=abc&state=s",
+        ] {
+            assert!(!is_authorization_paste(value));
+        }
+        assert!(matches!(
+            plan_import(&json!({"session_key":"sk-ant-sid01-demo"}), false, 0),
+            ImportPlan::SessionKey { .. }
+        ));
+        assert!(matches!(
+            plan_import(&json!({"api_key":"sk-ant-api03-demo"}), false, 0),
+            ImportPlan::Direct(_)
+        ));
+    }
+
+    #[test]
+    fn pasted_setup_mode_does_not_prove_official_origin_or_lifetime() {
+        let body = json!({"type":"setup-token", "scope":"inference", "access_token":"opaque/+=="});
+        let ImportPlan::Direct(o) = plan_import(&body, false, 1000) else {
+            panic!()
+        };
+        let cred = imported_credential_from_oauth(&o, &json!({}), 1000);
+        assert_eq!(cred["mode"], "setup-token");
+        assert!(cred["expires_at"].is_null());
+        let mut vm =
+            json!({"claude":{"expires_at":12345,"has_refresh":true,"mode":"official-setup-token"}});
+        persist_oauth_to_vm(
+            &mut vm,
+            &cred,
+            &PersistOptions {
+                operator_import: true,
+                ..Default::default()
+            },
+            1000,
+        );
+        assert_eq!(vm["claude"]["mode"], "setup-token");
+        assert!(vm["claude"]["expires_at"].is_null());
+        assert_eq!(vm["claude"]["has_refresh"], false);
+    }
+
+    #[test]
+    fn pasted_setup_worker_file_preserves_grant_and_fills_only_missing_scopes() {
+        use crate::credfile::{WriteOptions, write_worker_credential_file};
+        let oat = format!("sk-ant-oat01-{}", "x".repeat(110));
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-oauth-paste-{}-{}",
+            std::process::id(),
+            js::now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        for (body, scopes) in [
+            (json!({"access_token":oat}), json!(["user:inference"])),
+            (
+                json!({"type":"setup-token", "access_token":oat}),
+                json!(["user:inference"]),
+            ),
+            (
+                json!({"type":"setup-token", "access_token":"opaque", "scopes":[]}),
+                json!(["user:inference"]),
+            ),
+            (
+                json!({"type":"setup-token", "access_token":"opaque", "scope":"inference"}),
+                json!(["user:inference"]),
+            ),
+            (
+                json!({"type":"setup-token", "access_token":"opaque", "scopes":["inference"]}),
+                json!(["user:inference"]),
+            ),
+            (
+                json!({"type":"setup-token", "access_token":"opaque", "scopes":["user:profile","inference"]}),
+                json!(["user:profile", "user:inference"]),
+            ),
+            (
+                json!({"type":"setup-token", "access_token":"opaque", "scopes":["user:profile"]}),
+                json!(["user:profile"]),
+            ),
+            (
+                json!({"type":"setup-token", "access_token":oat, "scopes":["user:profile","user:inference"], "refresh_token":"test-refresh", "expires_at":1800000000}),
+                json!(["user:profile", "user:inference"]),
+            ),
+        ] {
+            let ImportPlan::Direct(o) = plan_import(&body, false, 0) else {
+                panic!()
+            };
+            let cred = imported_credential_from_oauth(&o, &json!({}), 0);
+            let normalized = normalize_oauth(&cred, 0);
+            assert_eq!(normalized["access_token"], body["access_token"]);
+            let file = write_worker_credential_file(&dir, &cred, &WriteOptions::default())
+                .unwrap()
+                .unwrap();
+            let doc: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let saved = &doc["claudeAiOauth"];
+            assert_eq!(saved["type"], "setup-token");
+            assert_eq!(saved["scopes"], scopes);
+            assert_eq!(saved["refreshToken"], body["refresh_token"]);
+            if body.get("expires_at").is_some() {
+                assert_eq!(saved["expiresAt"], 1800000000000_i64);
+            } else {
+                assert!(saved.get("expiresAt").is_none());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pasted_refreshable_grant_keeps_scope_and_expiry_even_with_oat_prefix() {
+        let body = json!({"type":"setup-token", "access_token":format!("sk-ant-oat01-{}", "x".repeat(110)), "refresh_token":"demo-refresh", "scope":"user:profile user:inference", "expires_at":1234567});
+        let ImportPlan::Direct(o) = plan_import(&body, false, 1000) else {
+            panic!()
+        };
+        let cred = imported_credential_from_oauth(&o, &json!({}), 1000);
+        assert_eq!(cred["refresh_token"], "demo-refresh");
+        assert_eq!(cred["expires_at"], 1234567);
+        assert_eq!(cred["scopes"], json!(["user:profile", "user:inference"]));
+        assert_eq!(cred["mode"], "setup-token");
+    }
 }

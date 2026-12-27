@@ -300,6 +300,56 @@ impl DockerSlotConsole {
     }
 }
 
+fn terminal_launch(
+    login: bool,
+    cli: &str,
+    token: &str,
+    user_home: &str,
+    claude_dir: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    if login {
+        if cli.is_empty() {
+            return Err("原生 CLI 缺失或不匹配，请先同步内核。".into());
+        }
+        return Ok(vm2_oauth::native_login::native_login_launch(
+            cli,
+            &config_dir(token),
+        ));
+    }
+    let launch = crate::shell::panel_shell_launch(cli, Some(user_home))?;
+    let mut env = vec![
+        format!("CLAUDE_CONFIG_DIR={claude_dir}"),
+        format!("{}={}", crate::shell::RC_ENV, launch.rc),
+    ];
+    if cli == format!("{user_home}/.kin/{}", vm2_kernelops::wrap::WRAP_CLI_BIN) {
+        // The shared refresh grant belongs to the control-plane writer, not the shell CLI.
+        env.push("CLAUDE_CODE_HOST_REFRESH=1".into());
+    }
+    Ok((launch.cmd, env))
+}
+
+#[cfg(test)]
+#[test]
+fn only_wrap_maintenance_shell_uses_host_refresh() {
+    let wrap = "/home/demo/.kin/cli-node";
+    let crag = "/home/demo/.kin/crag-v2/claude";
+    for (login, cli, expected) in [
+        (false, wrap, true),
+        (true, wrap, false),
+        (false, crag, false),
+        (true, crag, false),
+        (false, "", false),
+    ] {
+        let (_, env) =
+            terminal_launch(login, cli, "demo", "/home/demo", "/home/demo/.claude").unwrap();
+        assert_eq!(
+            env.iter().any(|s| s == "CLAUDE_CODE_HOST_REFRESH=1"),
+            expected
+        );
+    }
+    assert!(terminal_launch(true, "", "demo", "/home/demo", "/home/demo/.claude").is_err());
+}
+
 #[async_trait]
 impl SlotConsole for DockerSlotConsole {
     fn check_shell(&self, vm_id: &str) -> SlotShellCheck {
@@ -389,18 +439,7 @@ impl SlotConsole for DockerSlotConsole {
         let user_home = vm2_slot::kind::slot_home(&js, &mode, &self.env);
         let user_name = vm2_slot::kind::slot_user(&js, &mode, &self.env);
         let claude_dir = vm2_slot::kind::slot_claude_dir(&js, &mode, &self.env);
-        let (cmd, extra_env) = if login {
-            vm2_oauth::native_login::native_login_launch(&cli, &config_dir(token))
-        } else {
-            let l = crate::shell::panel_shell_launch(&cli, Some(&user_home))?;
-            (
-                l.cmd,
-                vec![
-                    format!("CLAUDE_CONFIG_DIR={claude_dir}"),
-                    format!("{}={}", crate::shell::RC_ENV, l.rc),
-                ],
-            )
-        };
+        let (cmd, extra_env) = terminal_launch(login, &cli, token, &user_home, &claude_dir)?;
         let mut env = vec![
             "TERM=xterm-256color".to_owned(),
             format!("HOME={user_home}"),

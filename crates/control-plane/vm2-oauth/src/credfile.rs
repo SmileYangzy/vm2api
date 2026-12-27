@@ -1143,18 +1143,15 @@ pub fn write_worker_credential_file(
     if is_official_setup_token_mode(mode) {
         scopes = vec![json!("user:inference")];
     } else if is_setup_token_mode(mode) {
-        scopes = scopes
-            .into_iter()
-            .map(|s| {
-                if s == json!("inference") {
-                    json!("user:inference")
-                } else {
-                    s
-                }
-            })
-            .collect();
-        if !scopes.contains(&json!("user:inference")) {
-            scopes = vec![json!("user:inference")];
+        for scope in &mut scopes {
+            if scope.as_str() == Some("inference") {
+                *scope = json!("user:inference");
+            }
+        }
+        // CLI login detection needs this local hint when no scopes were supplied.
+        // It does not verify the grant or establish an expiry date.
+        if scopes.is_empty() {
+            scopes.push(json!("user:inference"));
         }
     }
     let expires_at_ms = expires_at_to_ms(n.get("expires_at"));

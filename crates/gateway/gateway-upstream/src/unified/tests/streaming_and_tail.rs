@@ -2357,3 +2357,315 @@ pub(super) fn eager_tool_streaming_respects_panel_legacy_and_per_tool_settings()
         assert_eq!(eager("On"), Some(true));
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unified_wrap_thinking_display_respects_routing_compat_summarized_and_passthrough() {
+    use hyper::server::conn::http1 as srv_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use scheduler_core::{EngineOptions, ManualClock};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+    use std::sync::Mutex;
+
+    struct AllowWrapLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowWrapLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct TempFileDrop(std::path::PathBuf);
+    impl Drop for TempFileDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    struct WrapRoutingFleet {
+        vms: Mutex<Vec<gateway_store::VmRuntimeRecord>>,
+        routing: Mutex<Value>,
+    }
+    impl FleetSnapshotStore for WrapRoutingFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: self.routing.lock().unwrap().clone(),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|v| v.vm_id.as_str() == id)
+                .cloned()
+                .map(Arc::new)
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(Arc::new)
+                .collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Ok(Arc::from("uds-wrap-td-tok"))
+        }
+    }
+
+    let uds_path = std::env::temp_dir().join(format!(
+        "vm2api-wrap-td-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = TempFileDrop(uds_path.clone());
+    let _ = std::fs::remove_file(&uds_path);
+    let listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+    let captured_uds: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_uds);
+    let sse_ok = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_td\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let uds_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cap = Arc::clone(&cap_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        use http_body_util::BodyExt as _;
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        cap.lock().unwrap().push(body.to_vec());
+                        let resp = http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(http_body_util::Full::new(Bytes::from_static(
+                                sse_ok.as_bytes(),
+                            )))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let clock = Arc::new(ManualClock::new(40_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-wrap-td"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: NodeKey::from("claude_vm:vm-wrap-td"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-wrap-td"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 8,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: NodeKey::from("claude_vm:vm-wrap-td"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-wrap-td"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let vm = gateway_store::VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-wrap-td"),
+        node_key: CompactString::const_new("claude_vm:vm-wrap-td"),
+        account_id: Some(CompactString::const_new(
+            "22222222-2222-4222-8222-222222222222",
+        )),
+        dataplane: CompactString::const_new("wrap"),
+        persona_preset: Some("official_full".to_owned()),
+        kernel_socket: Some(uds_path.clone()),
+        worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+        ..Default::default()
+    };
+    let fleet = Arc::new(WrapRoutingFleet {
+        vms: Mutex::new(vec![vm]),
+        routing: Mutex::new(json!({ "compatibility": { "thinking_display": "summarized" } })),
+    });
+    let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+        std::path::PathBuf::from("/virtual"),
+        fleet.clone(),
+        Arc::new(AllowWrapLicense),
+    ));
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        crag_client,
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak-wrap-td"),
+        status: CompactString::const_new("active"),
+        tier_policy: Some(json!({ "category": "api" })),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+        ..Default::default()
+    };
+
+    let send_case = |req_id: &'static str, display: Option<&str>| {
+        let runner = &runner;
+        let api_key = api_key.clone();
+        let thinking = match display {
+            Some(d) => json!({ "type": "adaptive", "display": d }),
+            None => json!({ "type": "adaptive" }),
+        };
+        let raw_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-opus-5-5",
+                "stream": false,
+                "max_tokens": 16000,
+                "thinking": thinking,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .unwrap(),
+        );
+        async move {
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::const_new(req_id),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body,
+                    api_key,
+                    client_ip: None,
+                    device_id: None,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                out,
+                UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK
+            ));
+        }
+    };
+
+    // 1. Explicit `summarized`: rewrites `omitted`, `updates`, and unset to `summarized` without updates beta.
+    send_case("req-td-sum-omitted", Some("omitted")).await;
+    send_case("req-td-sum-updates", Some("updates")).await;
+    send_case("req-td-sum-unset", None).await;
+    // 2. Omitted key defaults to `summarized`.
+    *fleet.routing.lock().unwrap() = json!({ "compatibility": {} });
+    send_case("req-td-default-omitted", Some("omitted")).await;
+    // 3. Explicit `passthrough`: preserves `omitted` and `updates` (with updates beta).
+    *fleet.routing.lock().unwrap() =
+        json!({ "compatibility": { "thinking_display": "passthrough" } });
+    send_case("req-td-pass-omitted", Some("omitted")).await;
+    send_case("req-td-pass-updates", Some("updates")).await;
+
+    let log = captured_uds.lock().unwrap();
+    assert_eq!(log.len(), 6);
+    for idx in 0..4 {
+        let env: Value = serde_json::from_slice(&log[idx]).unwrap();
+        assert_eq!(
+            env["body"]["thinking"]["display"], "summarized",
+            "idx={idx}"
+        );
+        let beta = env["headers"]["anthropic-beta"].as_str().unwrap_or("");
+        assert!(
+            !beta.contains("thinking-display-updates-2026-08-18"),
+            "idx={idx} beta={beta}"
+        );
+        for crag_key in ["crag_persona_preset", "crag_prompt_spec", "crag_env"] {
+            assert!(
+                env["body"].get(crag_key).is_none(),
+                "idx={idx} leaked {crag_key}"
+            );
+        }
+    }
+    let env_pass_omitted: Value = serde_json::from_slice(&log[4]).unwrap();
+    assert_eq!(env_pass_omitted["body"]["thinking"]["display"], "omitted");
+    let env_pass_updates: Value = serde_json::from_slice(&log[5]).unwrap();
+    assert_eq!(env_pass_updates["body"]["thinking"]["display"], "updates");
+    assert!(
+        env_pass_updates["headers"]["anthropic-beta"]
+            .as_str()
+            .unwrap_or("")
+            .contains("thinking-display-updates-2026-08-18")
+    );
+
+    uds_handle.abort();
+}

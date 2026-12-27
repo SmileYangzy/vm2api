@@ -7,8 +7,8 @@
 //! a sibling directory, verified (`verify_crag_v2_tree`), then published file by file with a
 //! backup for rollback (`stageCragV2Tree` / `publishCragTree`).
 //!
-//! Not ported (DIFFERENCES H-6): the arm64 native CLI (`KIN_NATIVE_CLI_ROOT`, arm64 hosts only)
-//! and `KIN_KVM_CRAG_PREINSTALL`.
+//! Local Linux ARM64 Docker slots use the verified native CLI overlay when configured.
+//! Not ported (DIFFERENCES H-6): `KIN_KVM_CRAG_PREINSTALL`.
 //! Cluster (node) slots answer `{ ok, remote: true }` like Node: their tree goes with the push.
 
 use serde_json::{Value, json};
@@ -215,6 +215,183 @@ pub fn is_crag_inference_slot(env: &vm2_crag::package::PackageEnv, vm: &Value) -
     crate::rollback::inspect_installed_crag_entry(env, vm)
 }
 
+// The image owns these paths. Never take a destination path from the manifest.
+// Install private dependencies first, then publish the launcher.
+const NATIVE_FILES: [&str; 8] = [
+    "glibc239/arm64/bun",
+    "glibc239/arm64/cli.js",
+    "glibc239/arm64/ld-linux-aarch64.so.1",
+    "glibc239/arm64/libc.so.6",
+    "glibc239/arm64/libpthread.so.0",
+    "glibc239/arm64/libdl.so.2",
+    "glibc239/arm64/libm.so.6",
+    WRAP_CLI_BIN,
+];
+
+fn native_slot(vm: &Value) -> bool {
+    let js = vm2_slot::json_bridge::from_serde(vm);
+    crate::host::node_id(vm).is_none()
+        && vm2_slot::kind::runtime_kind(&js) == vm2_slot::kind::RuntimeKind::Docker
+        && !vm2_slot::kind::is_codex_vm(&js)
+        && matches!(
+            vm["platform"].as_str(),
+            None | Some("" | "claude" | "anthropic")
+        )
+}
+
+fn regular_hash(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("expected regular CLI file"));
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn verify_native(root: &Path, portable: &Path) -> Result<(), Value> {
+    verify_native_files(root, portable, root)
+}
+
+// Always read the image-owned manifest, never one from the writable slot.
+fn verify_native_files(root: &Path, portable: &Path, files_root: &Path) -> Result<(), Value> {
+    let invalid = || fail("native_cli_invalid", "Invalid ARM64 CLI bundle");
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(root.join("manifest.json")).is_ok_and(|m| m.is_file())
+    {
+        return Err(invalid());
+    }
+    for dir in [
+        files_root.to_owned(),
+        files_root.join("glibc239"),
+        files_root.join("glibc239/arm64"),
+    ] {
+        if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return Err(invalid());
+        }
+    }
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(root.join("manifest.json")).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+    if manifest["schema"] != 1
+        || manifest["source_sha256"] != regular_hash(portable).map_err(|_| invalid())?
+    {
+        return Err(fail(
+            "native_cli_source_mismatch",
+            "Rebuild native CLI for this wrap version",
+        ));
+    }
+    let files = manifest["files"].as_object().ok_or_else(invalid)?;
+    if files.len() != NATIVE_FILES.len() {
+        return Err(invalid());
+    }
+    for file in NATIVE_FILES {
+        let hash = regular_hash(&files_root.join(file)).map_err(|_| invalid())?;
+        if files.get(file).and_then(Value::as_str) != Some(hash.as_str()) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn native_overlay(vm: &Value) -> Option<PathBuf> {
+    std::env::var_os("KIN_NATIVE_CLI_ROOT")
+        .filter(|v| {
+            !v.is_empty()
+                && cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && native_slot(vm)
+        })
+        .map(PathBuf::from)
+}
+
+fn wrap_terminal_slot(env: &vm2_crag::package::PackageEnv, vm: &Value) -> bool {
+    let Some(id) = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let wrapper = wrap_cli_home_dir(&env.project_root, id).join(WRAP_KERNEL_WRAPPER);
+    native_slot(vm)
+        && matches!(
+            vm.get("dataplane").and_then(Value::as_str),
+            None | Some("" | "wrap")
+        )
+        && !env.is_custom_os_slot(Some(vm))
+        && !is_crag_inference_slot(env, vm)
+        && fs::symlink_metadata(&wrapper).is_ok_and(|m| m.is_file())
+        && fs::read_to_string(wrapper)
+            .is_ok_and(|s| s == vm2_kernelops::wrap::wrap_kernel_wrapper_script())
+}
+
+/// Resolve the installed native wrap CLI for both panel shell and login. A missing or
+/// damaged installation must be synchronized, not silently replaced by another CLI.
+pub fn native_wrap_terminal_bin(
+    wrap: &WrapFiles,
+    env: &vm2_crag::package::PackageEnv,
+    slot_env: &vm2_slot::env::SlotEnv,
+    vm: &Value,
+) -> Result<Option<String>, Value> {
+    let Some(root) = native_overlay(vm) else {
+        return Ok(None);
+    };
+    if !wrap_terminal_slot(env, vm) {
+        return Ok(None);
+    }
+    let id = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail("vm_required", "vm id required"))?;
+    let dest = wrap_cli_home_dir(&env.project_root, id);
+    let portable = wrap.cli_payload_path(WRAP_CLI_BIN, &wrap.template_dir()?);
+    verify_native_files(&root, &portable, &dest)?;
+    let home = vm2_slot::kind::slot_home(
+        &vm2_slot::json_bridge::from_serde(vm),
+        &vm2_slot::kind::ModeOpts::default(),
+        slot_env,
+    );
+    Ok(Some(format!("{home}/.kin/{WRAP_CLI_BIN}")))
+}
+
+fn wrap_payloads(
+    ctx: &LayoutCtx<'_>,
+    vm: &Value,
+    src: &Path,
+    dest: &Path,
+) -> Result<Vec<(PathBuf, PathBuf)>, Value> {
+    let cli = ctx.wrap.cli_payload_path(WRAP_CLI_BIN, src);
+    let mut pairs = Vec::new();
+    let overlay = native_overlay(vm);
+    if let Some(root) = overlay {
+        verify_native(&root, &cli)?;
+        for path in [
+            dest.to_owned(),
+            dest.join("glibc239"),
+            dest.join("glibc239/arm64"),
+        ] {
+            if fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
+                return Err(fail("native_cli_invalid", "Unsafe CLI destination"));
+            }
+        }
+        for file in NATIVE_FILES {
+            let target = dest.join(file);
+            if fs::symlink_metadata(&target).is_ok_and(|m| !m.is_file()) {
+                return Err(fail("native_cli_invalid", "Unsafe CLI file"));
+            }
+            pairs.push((root.join(file), target));
+        }
+    } else {
+        pairs.push((cli, dest.join(WRAP_CLI_BIN)));
+    }
+    let cc = ctx.wrap.cli_payload_path(CC_NODE_BIN, src);
+    if is_file(&cc) {
+        pairs.push((cc, dest.join(CC_NODE_BIN)));
+    }
+    Ok(pairs)
+}
+
 /// `materializeWrapCli(projectRoot, vm, { uid, gid })`.
 pub fn materialize_wrap_cli(
     ctx: &LayoutCtx<'_>,
@@ -238,6 +415,10 @@ pub fn materialize_wrap_cli(
     if let Err(e) = fs::create_dir_all(&dest) {
         return fail("wrap_cli_write_failed", e.to_string());
     }
+    let payloads = match wrap_payloads(ctx, vm, &src, &dest) {
+        Ok(pairs) => pairs,
+        Err(error) => return error,
+    };
     let r = (|| -> std::io::Result<bool> {
         // installKernelPayload(src, dest, projectRoot)
         let dir_kernel = ctx
@@ -266,12 +447,8 @@ pub fn materialize_wrap_cli(
         }
         write_wrapper(&dest)?;
         let mut changed = kernel_changed;
-        for name in [WRAP_CLI_BIN, CC_NODE_BIN] {
-            let from = ctx.wrap.cli_payload_path(name, &src);
-            if name == CC_NODE_BIN && !is_file(&from) {
-                continue;
-            }
-            changed = replace_file(&from, &dest.join(name))? || changed;
+        for (from, to) in payloads {
+            changed = replace_file(&from, &to)? || changed;
         }
         Ok(changed)
     })();
@@ -649,8 +826,8 @@ fn kernel_would_change(src: &Path, dest: &Path) -> bool {
 }
 
 /// `inspectKernelChanges(projectRoot, [vm], { routing })` for one slot (check-only; the item
-/// without `id` / `dataplane`, which the fleet adds). Native arm64 CLI capture is not ported
-/// (H-6); local custom-OS shared-store drift is checked via `shared_store_crag_would_change`.
+/// without `id` / `dataplane`, which the fleet adds). Local
+/// custom-OS shared-store drift is checked via `shared_store_crag_would_change`.
 pub fn inspect_kernel_change(ctx: &LayoutCtx<'_>, vm: &Value, dataplane: &str) -> Value {
     let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
     let dest = wrap_cli_home_dir(ctx.project_root, id);
@@ -724,11 +901,10 @@ pub fn inspect_kernel_change(ctx: &LayoutCtx<'_>, vm: &Value, dataplane: &str) -
         return json!({ "ok": false, "code": sample.get("code").cloned().unwrap_or(Value::Null), "kernel_changed": false });
     }
     let dir = std::path::PathBuf::from(sample.get("dir").and_then(Value::as_str).unwrap_or(""));
-    let mut pairs: Vec<(std::path::PathBuf, std::path::PathBuf)> =
-        vm2_kernelops::wrap::WRAP_CLI_FILES
-            .iter()
-            .map(|n| (dir.join(n), dest.join(n)))
-            .collect();
+    let mut pairs = match wrap_payloads(ctx, vm, &dir, &dest) {
+        Ok(pairs) => pairs,
+        Err(error) => return error,
+    };
     let kernel_src = ctx.wrap.kernel_payload_path(&dir).unwrap_or_default();
     pairs.push((kernel_src, dest.join(WRAP_KERNEL_BIN)));
     let changed = pairs.iter().any(|(s, d)| kernel_would_change(s, d)) || pending;
@@ -854,6 +1030,164 @@ pub(crate) mod tests {
             now_ms: || 1_700_000_000_000,
         };
         (FsPackageTrust::new(pkg_env), wrap)
+    }
+
+    #[test]
+    fn native_wrap_scope_is_local_claude_docker_only() {
+        assert!(native_slot(
+            &json!({"runtime_type":"docker", "platform":"anthropic"})
+        ));
+        for vm in [
+            json!({"node_id":"remote"}),
+            json!({"runtime":{"type":"kvm"}}),
+            json!({"runtime_type":"host"}),
+            json!({"platform":"openai"}),
+            json!({"family":"codex"}),
+            json!({"platform":"gemini"}),
+        ] {
+            assert!(!native_slot(&vm), "{vm}");
+        }
+    }
+
+    #[test]
+    fn native_wrap_capture_refuses_installed_launcher_without_overlay_flag() {
+        let dir = temp_root("capture");
+        let (_, wrap) = make_pkg_and_wrap(&dir);
+        let dest = wrap_cli_home_dir(&dir, "test");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(
+            dest.join(WRAP_CLI_BIN),
+            b"#!/bin/sh\n# native-cli bundle: test\n",
+        )
+        .unwrap();
+        assert!(!wrap.native_cli_capture);
+        assert_eq!(
+            wrap.capture(&json!({"id":"test"}))["code"],
+            "native_cli_capture_unsupported"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_wrap_terminal_excludes_crag_and_non_wrap_placements() {
+        let dir = temp_root("terminal");
+        let (package, _) = make_pkg_and_wrap(&dir);
+        let env = package.env();
+        let vm = json!({"id":"test", "runtime_type":"docker", "dataplane":"wrap"});
+        let dest = wrap_cli_home_dir(&dir, "test");
+        fs::create_dir_all(&dest).unwrap();
+        write_wrapper(&dest).unwrap();
+        assert!(wrap_terminal_slot(env, &vm));
+        for patch in [
+            json!({"dataplane":"crag"}),
+            json!({"dataplane":"cc"}),
+            json!({"kernel_installation":{"kernel":"crag"}}),
+            json!({"runtime":{"runtime_variant":"crag-v2"}}),
+            json!({"kernel":"crag-debian13"}),
+            json!({"node_id":"remote"}),
+            json!({"runtime_type":"kvm"}),
+            json!({"family":"codex"}),
+        ] {
+            let mut other = vm.clone();
+            other
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(!wrap_terminal_slot(env, &other), "{other}");
+        }
+        write_crag_wrapper(&dest).unwrap();
+        assert!(!wrap_terminal_slot(env, &vm));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_wrap_rejects_wrong_source_partial_corrupt_or_linked_bundle() {
+        let dir = temp_root("bundle");
+        let src = dir.join("portable");
+        let manifest = dir.join("manifest.json");
+        fs::write(&src, b"source").unwrap();
+        fs::create_dir_all(dir.join("glibc239/arm64")).unwrap();
+        let mut m = json!({"schema":1, "source_sha256":regular_hash(&src).unwrap(), "files":{}});
+        for name in NATIVE_FILES {
+            fs::write(dir.join(name), name).unwrap();
+            m["files"][name] = json!(regular_hash(&dir.join(name)).unwrap());
+        }
+        fs::write(&manifest, m.to_string()).unwrap();
+        verify_native(&dir, &src).unwrap();
+        fs::write(&src, b"wrong").unwrap();
+        assert_eq!(
+            verify_native(&dir, &src).unwrap_err()["code"],
+            "native_cli_source_mismatch"
+        );
+        fs::write(&src, b"source").unwrap();
+        let launcher = dir.join(WRAP_CLI_BIN);
+        fs::write(&launcher, b"corrupt").unwrap();
+        assert!(verify_native(&dir, &src).is_err());
+        fs::write(&launcher, WRAP_CLI_BIN).unwrap();
+        let mut partial = m.clone();
+        partial["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove(WRAP_CLI_BIN);
+        fs::write(&manifest, partial.to_string()).unwrap();
+        assert!(verify_native(&dir, &src).is_err());
+        fs::write(&manifest, m.to_string()).unwrap();
+        let orig = dir.join("original");
+        fs::rename(&launcher, &orig).unwrap();
+        std::os::unix::fs::symlink(orig, launcher).unwrap();
+        assert!(verify_native(&dir, &src).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable ARM64 project and image-owned templates"]
+    fn native_wrap_image_install_reload() {
+        let root = PathBuf::from(std::env::var_os("WRAP_TEST_PROJECT").unwrap());
+        let native = PathBuf::from(std::env::var_os("KIN_NATIVE_CLI_ROOT").unwrap());
+        let (package, mut wrap) = make_pkg_and_wrap(&root);
+        wrap.catalog.wrap_cli_root = std::env::var("KIN_WRAP_CLI_ROOT").unwrap();
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &|_| panic!("wrap fixture must not use CRAG"),
+        };
+        let vm = json!({"id":"isolated", "runtime_type":"docker", "platform":"anthropic"});
+        let dest = wrap_cli_home_dir(&root, "isolated");
+        assert!(!dest.exists());
+        let sync = || materialize_dataplane(&ctx, &vm, "wrap", None, None);
+        let drift = || inspect_kernel_change(&ctx, &vm, "wrap");
+        let first = sync();
+        assert_eq!(first["ok"], true, "{first}");
+        let terminal = || {
+            native_wrap_terminal_bin(&wrap, package.env(), &vm2_slot::env::SlotEnv::empty(), &vm)
+        };
+        assert_eq!(
+            terminal().unwrap().as_deref(),
+            Some("/home/kincli/.kin/cli-node")
+        );
+        assert_eq!(first["kernel_changed"], true);
+        assert_eq!(first["auth_cli_changed"], false);
+        let entry = dest.join(WRAP_CLI_BIN);
+        assert!(
+            files_equal(&entry, &native.join(WRAP_CLI_BIN)),
+            "portable CLI installed"
+        );
+        assert_eq!(drift()["kernel_changed"], false);
+        assert_eq!(sync()["changed"], false);
+        let portable = wrap.template_dir().unwrap().join(WRAP_CLI_BIN);
+        fs::copy(&portable, &entry).unwrap();
+        assert_eq!(drift()["kernel_changed"], true);
+        assert_eq!(sync()["changed"], true);
+        assert!(files_equal(&entry, &native.join(WRAP_CLI_BIN)));
+        let js = dest.join("glibc239/arm64/cli.js");
+        fs::write(&js, b"stale").unwrap();
+        assert!(terminal().is_err());
+        assert_eq!(drift()["kernel_changed"], true);
+        assert_eq!(sync()["changed"], true);
+        assert_eq!(drift()["kernel_changed"], false);
+        assert!(!wrap.native_cli_capture); // Capture must use the installed marker even with the flag off.
+        assert_eq!(wrap.capture(&vm)["code"], "native_cli_capture_unsupported");
     }
 
     #[test]

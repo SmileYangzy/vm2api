@@ -2,6 +2,7 @@ import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
   credEndpointOf,
+  isAuthorizationPaste,
   defaultImportKind,
   defaultImportMethod,
   IMPORT_KINDS,
@@ -137,5 +138,36 @@ describe('credEndpointOf', () => {
     ).toBe('oauth')
     expect(credEndpointOf(claude({ has_token: false }))).toBe('none')
     expect(credEndpointOf(undefined)).toBe('none')
+  })
+})
+
+describe('credential paste', () => {
+  it('rejects authorization codes and links before import', () => {
+    for (const value of [
+      'example-code#example-state',
+      ' https://example.invalid/oauth/authorize?state=demo ',
+      'http://localhost:1234/callback?code=example&state=demo',
+      'code=example&state=demo',
+      '?state=s&code=c',
+      'localhost:1234/callback?state=s&code=c',
+      'code=c&scope=x&state=s',
+      'claude.ai/oauth/authorize?client_id=demo',
+      'Authorization code: abc#def',
+      '授权码： abc#def',
+    ])
+      expect(isAuthorizationPaste(value)).toBe(true)
+  })
+
+  it('keeps opaque tokens, cookies and console keys', () => {
+    for (const value of [
+      'opaque/+==',
+      'a.b.c',
+      'sk-ant-sid01-demo',
+      'sk-ant-api03-demo',
+      'code=only',
+      'state=only',
+      'no-code=abc&state=s',
+    ])
+      expect(isAuthorizationPaste(value)).toBe(false)
   })
 })
