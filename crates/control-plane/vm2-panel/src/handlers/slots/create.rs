@@ -33,8 +33,8 @@ pub trait SlotCreateRuntime: Send + Sync {
     /// The record factory for this request (vm2-slot `BodyFactory` over the vm2d `CreateEnv`, with
     /// the routing config and the AFO defaults resolved).
     async fn factory(&self, body: &JsObject, caller: Caller) -> Box<dyn RecordFactory + '_>;
-    /// Ids a new slot must not take: account rows of deleted slots (`accountQuota.snapshot()`).
-    fn historic_ids(&self) -> Vec<String>;
+    /// New slots may not inherit persisted or trashed slot identities.
+    async fn historic_ids(&self) -> Result<Vec<String>, String>;
     async fn codex_id_in_use(&self, id: &str) -> Result<bool, String>;
     /// `panelUsers.getById(id).vm_create_quota` (`None` = no such user).
     fn user_vm_create_quota(&self, id: &str) -> Option<f64>;
@@ -147,7 +147,10 @@ pub async fn create(
             .get("id")
             .filter(|v| truthy(Some(v)))
             .map(|v| super::js::string(Some(v))),
-        historic_ids: rt.historic_ids(),
+        historic_ids: match rt.historic_ids().await {
+            Ok(ids) => ids,
+            Err(message) => return err(503, json!({"ok":false,"error":{"message":message}})),
+        },
         ..CreateSpec::default()
     };
     if let Some(raw) = &spec.requested_id

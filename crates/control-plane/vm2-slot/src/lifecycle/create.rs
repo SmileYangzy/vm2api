@@ -1310,6 +1310,26 @@ pub fn sanitize_requested_id(raw: &str) -> String {
 }
 
 impl SlotLifecycle {
+    /// Augment persisted ids for both POST create and package import. Restore
+    /// and write-back target an existing logical slot and do not use this path.
+    pub fn occupied_for_create(
+        &self,
+        mut ids: Vec<String>,
+    ) -> Result<Vec<String>, crate::trash::TrashError> {
+        ids.extend(
+            self.deps
+                .trash
+                .list()?
+                .into_iter()
+                .filter_map(|(_, meta)| meta.map(|m| m.slot_id)),
+        );
+        ids.extend(self.deps.mirror.pending_deletes());
+        ids.extend(self.reserved.lock().expect("reserved lock").iter().cloned());
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// Pick the id: `body.id` or `vm-<pad(nextNumericIndex)>`; reserve it.
     pub fn allocate_id(&self, spec: &CreateSpec) -> Result<(String, u64), StepError> {
         let pending = self.deps.mirror.pending_deletes();
@@ -1349,7 +1369,11 @@ impl SlotLifecycle {
         if !is_valid_vm_id(&id) {
             return Err(StepError::new(400, "invalid_id", "invalid id"));
         }
-        if self.deps.store.exists(&id) || reserved.contains(&id) || pending.contains(&id) {
+        if self.deps.store.exists(&id)
+            || reserved.contains(&id)
+            || pending.contains(&id)
+            || spec.historic_ids.contains(&id)
+        {
             return Err(StepError::new(409, "vm_id_exists", "vm id exists"));
         }
         // Checked and taken under the same lock: no two creates get one id.
@@ -2243,6 +2267,79 @@ pub(crate) mod codex_lifecycle_tests {
             cluster: None,
         });
         (lc, runtime, sched)
+    }
+
+    #[tokio::test]
+    async fn new_slot_skips_deleted_identity_but_restore_and_restart_keep_it() {
+        use crate::identity::profile::ensure_new_slot_machine_profile;
+        let tmp =
+            std::env::temp_dir().join(format!("vm2-isolation-{}", super::super::power::uuid_v4()));
+        std::fs::create_dir_all(tmp.join("vms/vm-01")).unwrap();
+        let (lc, _, _) = make_lifecycle(&tmp);
+        let profile = |vm: &mut JsObject| {
+            ensure_new_slot_machine_profile(vm, "test-only", &SlotEnv::empty()).unwrap()
+        };
+        let blank = |id: &str| {
+            JsObject::new()
+                .with("id", id)
+                .with("computer_os", "linux")
+                .with("claude", JsObject::new())
+        };
+        let mut old = blank("vm-01");
+        let original = profile(&mut old);
+        lc.deps.store.write("vm-01", &old).unwrap();
+        let saved = lc
+            .deps
+            .trash
+            .trash("vm-01", crate::trash::TrashReason::Delete, "test")
+            .unwrap();
+        let mut spec = CreateSpec {
+            historic_ids: lc
+                .occupied_for_create(vec!["vm-02".into(), "vm-04".into()])
+                .unwrap(),
+            ..Default::default()
+        };
+        for id in ["vm-01", "vm-02"] {
+            spec.requested_id = Some(id.into());
+            assert_eq!(lc.allocate_id(&spec).unwrap_err().code, "vm_id_exists");
+        }
+        spec.requested_id = None;
+        let (id, idx) = lc.allocate_id(&spec).unwrap();
+        assert_eq!((id.as_str(), idx), ("vm-03", 3));
+        let fresh = profile(&mut blank(&id));
+        lc.restore_from_trash(&saved.entry).await.unwrap();
+        let restored = lc.deps.store.read("vm-01").unwrap().unwrap();
+        // Dropping the restore guard signals its queue job; the job releases
+        // the exclusive counter asynchronously before normal commands can run.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while lc.exec.exclusive_active("vm-01") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("restore did not release the slot queue");
+        let restarted = lc
+            .execute(
+                "vm-01",
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .unwrap()
+            .vm
+            .unwrap();
+        for k in ["device_id", "machine_id"] {
+            assert!(original.get(k).is_some());
+            assert_ne!(original.get(k), fresh.get(k));
+            for record in [&restored, &restarted] {
+                assert_eq!(
+                    original.get(k),
+                    record.get("machine_profile").and_then(|p| p.get(k))
+                );
+            }
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     /// `computer_os`: Claude slots record the chosen system and the concrete computer the

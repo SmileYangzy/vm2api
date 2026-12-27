@@ -160,6 +160,25 @@ impl SlotIdentitiesRepo {
             .and_then(|r| decode(&r, &now)))
     }
 
+    /// Allocation needs slot ids, not just account UUIDs. Inactive identities and
+    /// ended grants still own history; a new slot must not resume their bindings.
+    pub async fn occupied_vm_ids(&self) -> Result<Vec<String>> {
+        let c = self.store.db().heavy().await?;
+        let rows = c
+            .query(
+                "SELECT slot_id FROM slot_identities
+             UNION SELECT raw_id FROM slot_identities
+             UNION SELECT id FROM accounts
+             UNION SELECT vm_id FROM accounts WHERE vm_id IS NOT NULL
+             UNION SELECT slot_id FROM credential_lifecycles
+             UNION SELECT DISTINCT vm_id FROM usage_logs WHERE vm_id IS NOT NULL
+             UNION SELECT DISTINCT vm_id FROM usage_dashboard_hourly_accounts WHERE vm_id <> ''",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
     pub async fn get(&self, slot_id: &str) -> Result<Option<SlotIdentity>> {
         if slot_id.is_empty() {
             return Ok(None);
@@ -587,4 +606,46 @@ impl SlotIdentitiesRepo {
             .await?;
         Ok(committed_if(n > 0, n > 0, &["slot_identities"]))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires VM2API_TEST_PG_URL for a disposable PostgreSQL database"]
+async fn occupied_vm_ids_include_uuid_accounts_inactive_slots_and_archives() {
+    let url = gateway_store::test_pg_url().expect("set VM2API_TEST_PG_URL");
+    let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+    let store = Store::new(
+        crate::pool::Db::from_pool(pool.clone()),
+        std::sync::Arc::new(crate::time::SystemClock),
+        crate::config::CacheConfig::from_env(),
+        crate::secure::SecretBox::new(None),
+    );
+    {
+        let c = pool.get().await.unwrap();
+        c.batch_execute("CREATE TEMP TABLE accounts(id text, vm_id text); SET search_path=pg_temp;
+            CREATE TEMP TABLE slot_identities(slot_id text, raw_id text, active int);
+            CREATE TEMP TABLE credential_lifecycles(slot_id text, status text);
+            CREATE TEMP TABLE usage_logs(vm_id text);
+            CREATE TEMP TABLE usage_dashboard_hourly_accounts(vm_id text);
+            INSERT INTO accounts VALUES ('00000000-0000-0000-0000-000000000001','vm-01'), ('vm-02',null);
+            INSERT INTO slot_identities VALUES ('vm-03','vm-04',0);
+            INSERT INTO credential_lifecycles VALUES ('vm-05','ended');
+            INSERT INTO usage_logs VALUES ('vm-06'), ('vm-06'), (null);
+            INSERT INTO usage_dashboard_hourly_accounts VALUES ('vm-07');").await.unwrap();
+    }
+    let mut ids = store.slot_identities().occupied_vm_ids().await.unwrap();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "00000000-0000-0000-0000-000000000001",
+            "vm-01",
+            "vm-02",
+            "vm-03",
+            "vm-04",
+            "vm-05",
+            "vm-06",
+            "vm-07"
+        ]
+    );
 }

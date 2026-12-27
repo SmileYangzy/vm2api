@@ -151,8 +151,22 @@ fn is_seed_account_row(a: &Value) -> bool {
     util == 0.0 && (status == "active" || !truthy(at(w5, "status"))) && !truthy(u.get("official"))
 }
 
+/// A summarized blank Claude slot has no binding to any account. Its id alone
+/// cannot prove ownership of an older snapshot, worker state or active grant.
+/// Partial callers without credential flags keep their legacy lookup semantics.
+pub(super) fn unbound_claude(vm: &Value) -> bool {
+    vm.get("has_token") == Some(&Value::Bool(false))
+        && !truthy(vm.get("has_refresh"))
+        && !truthy(vm.get("account_uuid"))
+        && !truthy(vm.get("email"))
+        && !super::summary::is_codex_vm_val(vm)
+}
+
 /// `findAccount(accountQuota, vm, snap)`.
 pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
+    if unbound_claude(vm) {
+        return None;
+    }
     let uuid = or(&[
         vm.get("account_uuid"),
         path(Some(vm), &["claude", "account_uuid"]),
@@ -211,6 +225,9 @@ impl AccountIndex {
 
     /// [`find_account`] through the index.
     pub fn find<'a>(&self, accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
+        if unbound_claude(vm) {
+            return None;
+        }
         let uuid = or(&[
             vm.get("account_uuid"),
             path(Some(vm), &["claude", "account_uuid"]),
@@ -1607,7 +1624,12 @@ pub fn enrich_vm_with(
         .find(accs, &v);
     let limits = vm2_core::routing::capacity::Capacity::resolve(routing, raw_v, acc, is_codex);
     limits.project(&mut v, is_codex);
-    let runtime = find_runtime(i, &v, acc, now);
+    let unbound = unbound_claude(&v);
+    let runtime = if unbound {
+        None
+    } else {
+        find_runtime(i, &v, acc, now)
+    };
     let rt = runtime.as_ref();
     let live_owned = live_credential(i, &vid, now);
     let live_cred = live_owned.as_ref();
@@ -2153,6 +2175,7 @@ pub fn enrich_vm_with(
             .as_ref()
             .map(|m| m.get(&vid).cloned().unwrap_or(Value::Null)),
     };
+    let cred_lifecycle = cred_lifecycle.map(|lc| if unbound { Value::Null } else { lc });
     // `resolveInferenceEngine`: every Claude alias and the global fallback normalize to `rust`.
     let resolved_engine = "rust";
     let jv = from_serde(&v);
@@ -2339,14 +2362,21 @@ pub fn enrich_vm_with(
                 v.get("email"),
                 at(acc, "email"),
                 at(worker_cred, "email"),
-                at(slot_ident, "email"),
+                if unbound {
+                    None
+                } else {
+                    at(slot_ident, "email")
+                },
             ]),
         );
     if let Some(lc) = &cred_lifecycle {
         o.set("credential_lifecycle", lc.clone());
     }
     if let Some(a) = &ex.aggregate {
-        o.set("credential_aggregate", a.clone());
+        o.set(
+            "credential_aggregate",
+            if unbound { Value::Null } else { a.clone() },
+        );
     }
     if let Some(h) = &ex.history {
         o.set("credential_history", h.clone());

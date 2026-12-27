@@ -85,6 +85,9 @@ fn codex_org_uuid(v: &Value) -> Option<&Value> {
 
 /// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
+    if super::view::unbound_claude(v) {
+        return None;
+    }
     let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
     let codex_org = codex_org_uuid(v).map(|u| format!("id:{}", string(Some(u))));
     let accounts: Vec<String> = [
@@ -520,6 +523,88 @@ mod tests {
         view::ListInputs,
     };
     use crate::p10::dashboard::stamp_vm_billing_pub;
+
+    #[test]
+    fn blank_slot_does_not_inherit_account_lifecycle_or_usage_from_old_id() {
+        use crate::handlers::slots::{summary::summarize_vm_with_routing, view::enrich_vm};
+        // Synthetic account snapshot; the response shape alone is not a binding.
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        let email = "account-1@example.invalid";
+        let old = json!({"slot_id":"vm-01", "email":email, "status":"active", "ended_at":null,
+            "load_source":"backfill", "loaded_at":"2026-12-10T10:39:48.513Z", "requests":12,
+            "total_tokens":430, "actual_cost":1.25});
+        let identity = json!({"slot_code":"vm-a-01", "slot_seq":1, "email":email});
+        let billing = json!({"accounts":[{"vm_id":"vm-01", "account_id":uuid, "today_cost":1.25}],
+            "lifetime_accounts":[{"account_id":uuid, "total_cost":1.25, "total_tokens":430}]});
+        let inputs = ListInputs {
+            account_snapshot: Some(
+                json!({"accounts":[{"vm_id":"vm-01", "account_id":uuid, "email":email, "requests":12, "last_probe":{"ok":true}}]}),
+            ),
+            lifecycles: Some(HashMap::from([("vm-01".into(), old.clone())])),
+            slot_identities: Some(HashMap::from([("vm-01".into(), identity.clone())])),
+            runtime_by_id: Some(HashMap::from([(
+                "vm-01".into(),
+                json!({"worker_status":{"credential":{"has_access":true,"email":email}}}),
+            )])),
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        let facts = DetailFacts {
+            slot_identity: Some(identity),
+            lifecycle_detail: Some(
+                json!({"credential_lifecycle":old, "credential_aggregate":{"requests":12}, "credential_history":[old]}),
+            ),
+            ..Default::default()
+        };
+        let blank = json!({"id":"vm-01", "platform":"anthropic", "family":"claude", "claude":{},
+            "created_at":"2026-12-27T10:08:06.430Z", "schedulable":false, "schedule_disabled_reason":"no_credential"});
+        let now = 1_798_380_000_000.0;
+        let project = |raw: &Value| {
+            let summary = summarize_vm_with_routing(raw, now, Some(&inputs.routing));
+            let mut listed = [enrich_vm(&summary, &inputs, "admin", now)];
+            stamp_vm_billing(&mut listed, Some(&billing), now);
+            let detail = build_vm_detail(
+                "vm-01",
+                Some(raw),
+                &[],
+                &inputs,
+                &facts,
+                "admin",
+                None,
+                true,
+                now,
+            )
+            .unwrap();
+            (listed.into_iter().next().unwrap(), detail["data"].clone())
+        };
+        let (list, detail) = project(&blank);
+        for row in [&list, &detail["vm"]] {
+            assert_eq!(row["has_token"], false);
+            assert!(row["email"].is_null() && row["account_uuid"].is_null());
+            assert!(row["credential_lifecycle"].is_null());
+            assert_eq!(row["lifetime_usage"]["tokens"], 0);
+        }
+        for key in [
+            "credential_lifecycle",
+            "credential_aggregate",
+            "account",
+            "billing",
+        ] {
+            assert!(detail[key].is_null(), "{key}");
+        }
+        assert_eq!(detail["credential_history"][0], old);
+        let bound = json!({"id":"vm-01", "platform":"anthropic", "created_at":"2026-12-09T14:40:49.791Z",
+            "claude":{"has_access":true, "has_refresh":true, "account_uuid":uuid, "email":email, "account_tier":"pro"}});
+        let (list, detail) = project(&bound);
+        for row in [&list, &detail["vm"]] {
+            assert_eq!(row["email"], email);
+            assert_eq!(row["account_uuid"], uuid);
+            assert_eq!(row["credential_lifecycle"], old);
+            assert_eq!(row["lifetime_usage"]["tokens"], 430);
+        }
+        assert_eq!(detail["account"]["account_id"], uuid);
+        assert_eq!(detail["credential_history"][0], old);
+    }
 
     #[tokio::test]
     async fn recovered_codex_usage_reaches_list_detail_and_dashboard_without_org_total() {

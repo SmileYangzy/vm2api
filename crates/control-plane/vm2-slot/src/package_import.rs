@@ -2748,7 +2748,10 @@ impl PackageCommit<'_> {
         let mut n = crate::owner::next_numeric_index(seen.iter());
         loop {
             let id = format!("vm-{}", crate::owner::pad_vm(n as f64));
-            if crate::vm_file::is_valid_vm_id(&id) && !self.store.exists(&id) {
+            if crate::vm_file::is_valid_vm_id(&id)
+                && !self.store.exists(&id)
+                && !extra.contains(&id)
+            {
                 return id;
             }
             n += 1;
@@ -2820,7 +2823,7 @@ impl PackageCommit<'_> {
                 if !crate::vm_file::is_valid_vm_id(&want) {
                     return Err(fail("invalid_id", "vm.id 无效"));
                 }
-                if !self.store.exists(&want) && reserve(&want) {
+                if !opts.occupied.contains(&want) && !self.store.exists(&want) && reserve(&want) {
                     want
                 } else {
                     renamed_from = Some(want.clone());
@@ -4430,7 +4433,12 @@ mod computer_system_import_tests {
             self.1.clone()
         }
         fn run(&self, argv: &[String], _: u64) -> Result<(), String> {
-            self.0.lock().unwrap().push(argv.to_vec());
+            // Each create represents a separate computer, even within one import test.
+            let seq = {
+                let mut calls = self.0.lock().unwrap();
+                calls.push(argv.to_vec());
+                calls.len()
+            };
             let arg = |f: &str| {
                 let i = argv.iter().position(|a| a == f)?;
                 argv.get(i + 1).map(String::as_str)
@@ -4441,12 +4449,13 @@ mod computer_system_import_tests {
                 fs::create_dir_all(p.parent().unwrap()).unwrap();
                 fs::write(p, body).unwrap();
             };
-            put("system/etc/hostname", "pc-a1\n");
+            put("system/etc/hostname", &format!("pc-a{seq}\n"));
+            let machine_id = 0x0123456789abcdef0123456789abcdef_u128 + (seq - 1) as u128;
+            put("system/etc/machine-id", &format!("{machine_id:032x}\n"));
             put(
-                "system/etc/machine-id",
-                "0123456789abcdef0123456789abcdef\n",
+                "system/hardware/mac",
+                &format!("aa:bb:cc:dd:ee:{seq:02x}\n"),
             );
-            put("system/hardware/mac", "aa:bb:cc:dd:ee:01\n");
             fs::create_dir_all(out.join("system/dmi/id")).unwrap();
             if arg("--os") == Some("macos") {
                 put(
@@ -4528,6 +4537,60 @@ mod computer_system_import_tests {
             None
         }
         fn lifecycle(&self, _: JsObject) {}
+    }
+
+    #[test]
+    fn package_create_renames_historic_id_and_skips_occupied_numbers() {
+        let root = scratch("history");
+        fs::create_dir_all(root.join("vms")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let identity = IdentityPackage {
+            identity: Arc::new(SlotIdentity::new(
+                root_str.clone(),
+                Arc::new(Tool::default()),
+                Arc::new(crate::machine_spec::SystemRandom),
+                crate::env::SlotEnv::empty(),
+                Arc::new(FixedPepper("test-only".into())),
+                Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+            )),
+            rest: Arc::new(Rest),
+        };
+        let store = crate::vm_file::VmStore::new(
+            root_str.clone(),
+            Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+        );
+        let src = JsObject::new()
+            .with("id", "vm-01")
+            .with("platform", "anthropic")
+            .with("kernel", DEFAULT_KERNEL)
+            .with("runtime", JsObject::new().with("type", "docker"));
+        let pkg = crate::package::build_vm_package(&src, None, None, None, None, 0);
+        let mut spec = parse_vm_package(&JsValue::Object(pkg), false, true, 0).unwrap();
+        let commit = PackageCommit {
+            project_root: &root_str,
+            store: &store,
+            exit: &Exit,
+            identity: &identity,
+            credentials: &UnlockedPackageCredentials,
+            now_ms: 1_700_000_000_000,
+        };
+        let opts = CommitOpts {
+            occupied: vec!["vm-01".into(), "vm-02".into()],
+            ..Default::default()
+        };
+        spec.stateless = false;
+        spec.id = Some("vm-01".into());
+        let restored = commit.commit(&spec, None, &opts, &|_| true).unwrap();
+        assert_eq!(restored.renamed_from.as_deref(), Some("vm-01"));
+        assert_eq!(
+            restored.vm.get("id").and_then(JsValue::as_str),
+            Some("vm-03")
+        );
+        spec.stateless = true;
+        let fresh = commit.commit(&spec, None, &opts, &|_| true).unwrap();
+        assert_eq!(fresh.vm.get("id").and_then(JsValue::as_str), Some("vm-04"));
+        assert!(!store.exists("vm-01"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Round-2 P2-2: a package without identity files that names `computer_os` builds a new

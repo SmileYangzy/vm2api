@@ -162,7 +162,10 @@ pub fn detail_billing_scope(
             lookup_billing(&idx, &summary).is_some()
         });
     BillingScope {
-        vm_id: summary.get("id").filter(|v| truthy(Some(v))).cloned(),
+        vm_id: summary
+            .get("id")
+            .filter(|v| !super::view::unbound_claude(&summary) && truthy(Some(v)))
+            .cloned(),
         account_id,
         closed_windows,
         has_cost,
@@ -663,7 +666,9 @@ pub fn build_vm_detail(
     let detail = build_account_billing(
         cost.as_ref(),
         billing,
-        summary.get("id"),
+        summary
+            .get("id")
+            .filter(|_| !super::view::unbound_claude(&summary)),
         account_id.as_ref(),
         at(acc.as_ref(), "window_history"),
         summary.get("estimate_5h"),
@@ -799,23 +804,15 @@ pub fn build_vm_detail(
         .set("rust_health", rust_health.unwrap_or(Value::Null));
     let mut data = Obj::new();
     data.set("vm", summary.clone());
-    if let Some(d) = &lc {
-        data.set(
+    if lc.is_some() {
+        // Mirror the scoped, current binding from the same projection as the list.
+        for field in [
             "credential_lifecycle",
-            d.get("credential_lifecycle")
-                .cloned()
-                .unwrap_or(Value::Null),
-        )
-        .set(
             "credential_aggregate",
-            d.get("credential_aggregate")
-                .cloned()
-                .unwrap_or(Value::Null),
-        )
-        .set(
             "credential_history",
-            d.get("credential_history").cloned().unwrap_or(Value::Null),
-        );
+        ] {
+            data.set(field, summary[field].clone());
+        }
     }
     data.set("proxy", or_null(&[summary.get("proxy")]))
         .set(

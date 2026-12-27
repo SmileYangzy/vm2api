@@ -3350,23 +3350,8 @@ impl SlotFleetRuntime for P6Runtime {
     fn afo_config(&self) -> Value {
         self.p6.afo_config()
     }
-    fn occupied_ids(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .accounts
-            .list()
-            .iter()
-            .filter_map(|a| {
-                a.get("account_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect();
-        out.extend(vm2_slot::lifecycle::VmPgMirror::pending_deletes(
-            self.slots.mirror.as_ref(),
-        ));
-        out.sort();
-        out.dedup();
-        out
+    async fn occupied_ids(&self) -> Result<Vec<String>, String> {
+        self.historic_ids().await
     }
     fn telemetry_default_enabled(&self) -> bool {
         self.routing_now()
@@ -3617,16 +3602,17 @@ impl SlotCreateRuntime for P6Runtime {
             },
         })
     }
-    fn historic_ids(&self) -> Vec<String> {
-        self.accounts
-            .list()
-            .iter()
-            .filter_map(|a| {
-                a.get("account_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect()
+    async fn historic_ids(&self) -> Result<Vec<String>, String> {
+        let ids = self
+            .store
+            .slot_identities()
+            .occupied_vm_ids()
+            .await
+            .map_err(|_| "读取槽位历史失败".to_owned())?;
+        self.slots
+            .lifecycle
+            .occupied_for_create(ids)
+            .map_err(|_| "读取槽位回收站失败".to_owned())
     }
     fn user_vm_create_quota(&self, id: &str) -> Option<f64> {
         self.vm_create_quota(id)

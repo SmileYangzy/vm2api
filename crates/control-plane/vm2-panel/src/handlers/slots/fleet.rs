@@ -115,7 +115,7 @@ pub trait SlotFleetRuntime: Send + Sync {
     /// `afoBackendModeStore.getConfig()`.
     fn afo_config(&self) -> Value;
     /// Ids still referenced elsewhere (account rows, pending deletes) that a new slot must not take.
-    fn occupied_ids(&self) -> Vec<String>;
+    async fn occupied_ids(&self) -> Result<Vec<String>, String>;
     /// `telemetryDefaultEnabled(routing)`.
     fn telemetry_default_enabled(&self) -> bool;
     /// `supplierTagStore.applyFromBody('vm', id, options, ...)`; `Err((status, code, msg))` on bad input.
@@ -575,7 +575,10 @@ pub async fn post_package(
         proxy_id_override: proxy_override,
         auto_allocate_proxy: auto_allocate,
         telemetry_default_enabled: rt.telemetry_default_enabled(),
-        occupied: rt.occupied_ids(),
+        occupied: match rt.occupied_ids().await {
+            Ok(ids) => ids,
+            Err(message) => return fail(503, "slot_history_unavailable", &message),
+        },
         actor,
         load_source: "vm_package_create".into(),
         ..CommitOpts::default()
@@ -856,8 +859,8 @@ mod tests {
         fn afo_config(&self) -> Value {
             json!({})
         }
-        fn occupied_ids(&self) -> Vec<String> {
-            Vec::new()
+        async fn occupied_ids(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
         }
         fn telemetry_default_enabled(&self) -> bool {
             true
